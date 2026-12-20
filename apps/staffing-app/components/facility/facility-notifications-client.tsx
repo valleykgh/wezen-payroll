@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import Link from 'next/link';
 import { apiFetch } from '@/lib/api-client';
 
 function getNotificationLink(message: string) {
@@ -77,7 +78,9 @@ export function FacilityNotificationsClient() {
     try {
       await apiFetch(`/api/facility/notifications/${id}/read`, { method: 'POST' });
       setItems((prev) => prev.map((item) => item.id === id ? { ...item, isRead: true } : item));
-      window.dispatchEvent(new CustomEvent('wezen-notifications-changed', { detail: { unreadCount: 0 } }));
+      window.dispatchEvent(new CustomEvent('wezen-notifications-changed'));
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Could not update notifications.');
     } finally {
       setBusy('');
     }
@@ -88,7 +91,9 @@ export function FacilityNotificationsClient() {
     try {
       await apiFetch('/api/facility/notifications/mark-all-read', { method: 'POST' });
       setItems((prev) => prev.map((item) => ({ ...item, isRead: true })));
-      window.dispatchEvent(new CustomEvent('wezen-notifications-changed', { detail: { unreadCount: 0 } }));
+      window.dispatchEvent(new CustomEvent('wezen-notifications-changed'));
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Could not update notifications.');
     } finally {
       setBusy('');
     }
@@ -102,12 +107,13 @@ export function FacilityNotificationsClient() {
 
   return (
     <div className="grid gap-4">
+      <Link href="/app/facility/applicants/index.html" className="rounded-2xl bg-cyan-700 p-4 text-center font-bold text-white">Review requests · Approve or reject</Link>
       <div className="rounded-3xl border-2 border-rose-200 bg-rose-50 p-5">
         <p className="text-xs font-extrabold uppercase tracking-[0.2em] text-rose-700">
           Facility Alert Center
         </p>
         <h2 className="mt-2 text-2xl font-extrabold text-rose-950">
-          {unreadCount} urgent unread alert{unreadCount === 1 ? '' : 's'}
+          {unreadCount} unread alert{unreadCount === 1 ? '' : 's'}
         </h2>
         <button
           type="button"

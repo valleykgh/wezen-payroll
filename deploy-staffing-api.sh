@@ -27,6 +27,19 @@ require_cmd aws
 require_cmd docker
 require_cmd jq
 require_cmd git
+require_cmd curl
+
+PUBLIC_API_URL="https://api.wezenstaffing.com"
+
+echo "0) Validating required Microsoft administrator sign-in configuration..."
+SSO_ENABLED="$(jq -r '[.containerDefinitions[] | select(.name == "'"$CONTAINER_NAME"'") | .environment[]? | select(.name == "ENTRA_WEB_SSO_ENABLED") | .value][0] // empty' "$TASK_DEF_FILE")"
+SSO_TENANT_ID="$(jq -r '[.containerDefinitions[] | select(.name == "'"$CONTAINER_NAME"'") | .environment[]? | select(.name == "ENTRA_WEB_TENANT_ID") | .value][0] // empty' "$TASK_DEF_FILE")"
+SSO_CLIENT_ID="$(jq -r '[.containerDefinitions[] | select(.name == "'"$CONTAINER_NAME"'") | .environment[]? | select(.name == "ENTRA_WEB_CLIENT_ID") | .value][0] // empty' "$TASK_DEF_FILE")"
+
+if [[ "$SSO_ENABLED" != "true" || ! "$SSO_TENANT_ID" =~ ^[0-9a-fA-F-]{36}$ || ! "$SSO_CLIENT_ID" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+  echo "Microsoft administrator sign-in must be enabled with valid tenant and client IDs in $TASK_DEF_FILE." >&2
+  exit 1
+fi
 
 echo "=== Deploy Staffing API ==="
 echo "Region:      $AWS_REGION"
@@ -112,6 +125,15 @@ aws ecs describe-services \
   --region "$AWS_REGION" \
   --query 'services[0].events[0:10].[createdAt,message]' \
   --output table
+
+echo "10) Verifying live Microsoft administrator sign-in configuration..."
+LIVE_SSO_CONFIG="$(curl --fail --silent --show-error --retry 3 --retry-delay 2 "$PUBLIC_API_URL/api/auth/microsoft/config")"
+if ! jq -e '.enabled == true and (.tenantId | type == "string") and (.clientId | type == "string") and (.redirectUri == "https://wezenstaffing.com/admin/login")' <<<"$LIVE_SSO_CONFIG" >/dev/null; then
+  echo "Live Microsoft administrator sign-in verification failed; the new revision is not considered valid." >&2
+  echo "$LIVE_SSO_CONFIG" | jq '{enabled,redirectUri}' >&2 || true
+  exit 1
+fi
+echo "Microsoft administrator sign-in is enabled in the live revision."
 
 rm -f "$TMP_TASK_DEF"
 

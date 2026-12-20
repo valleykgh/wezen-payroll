@@ -1,7 +1,7 @@
 import PDFDocument from "pdfkit";
 import fs from "fs";
 import path from "path";
-import { CandidateDetails, PAY_RATES, PaystubRecord } from "./paystubGenerator";
+import { CandidateDetails, PAY_RATES, PaystubRecord, PaystubRecordWithYtd, recordsWithYtdPaid } from "./paystubGenerator";
 
 export type PaystubRates = {
   regular: number;
@@ -53,7 +53,7 @@ function labelValue(doc: PDFKit.PDFDocument, label: string, value: string, x: nu
   doc.font("Helvetica").fontSize(9).text(value, x + labelWidth + 8, y + 5, { width: valueWidth });
 }
 
-function drawPaystub(doc: PDFKit.PDFDocument, employee: string, candidate: CandidateDetails, record: PaystubRecord, rates: PaystubRates) {
+function drawPaystub(doc: PDFKit.PDFDocument, employee: string, candidate: CandidateDetails, record: PaystubRecordWithYtd, rates: PaystubRates) {
   const logo = logoPath();
   if (logo) doc.image(logo, 482, 24, { fit: [82, 82], align: "center", valign: "center" });
   doc.fillColor(INK).font("Helvetica-Bold").fontSize(12).text("Wezen Staffing", 40, 36);
@@ -77,18 +77,18 @@ function drawPaystub(doc: PDFKit.PDFDocument, employee: string, candidate: Candi
   doc.text("HOURS", columns.hours, 382, { width: 60, align: "right" });
   doc.text("CURRENT", columns.amount, 382, { width: 74, align: "right" });
   const earnings = [
-    ["REGULAR", rates.regular, record.regularHours],
-    ["OVERTIME", rates.overtime, record.overtimeHours],
-    ["DOUBLE", rates.doubleTime, record.doubleTimeHours],
-    ["HOLIDAY", rates.holiday, record.holidayHours],
+    ["REGULAR", rates.regular, record.regularHours, record.regularEarnings],
+    ["OVERTIME", rates.overtime, record.overtimeHours, record.overtimeEarnings],
+    ["DOUBLE", rates.doubleTime, record.doubleTimeHours, record.doubleTimeEarnings],
+    ["HOLIDAY", rates.holiday, record.holidayHours, record.holidayEarnings],
   ] as const;
   doc.font("Helvetica").fontSize(9).fillColor(INK);
-  earnings.forEach(([label, rate, worked], index) => {
+  earnings.forEach(([label, rate, worked, earned], index) => {
     const y = 402 + index * 18;
     doc.text(label, columns.label, y, { width: 130 });
     doc.text(dollars(rate), columns.rate, y, { width: 60, align: "right" });
     doc.text(hours(worked), columns.hours, y, { width: 60, align: "right" });
-    doc.text(dollars(rate * worked), columns.amount, y, { width: 74, align: "right" });
+    doc.text(dollars(earned ?? rate * worked), columns.amount, y, { width: 74, align: "right" });
   });
 
   sectionBand(doc, "PAYMENT RECONCILIATION", 484);
@@ -106,32 +106,39 @@ function drawPaystub(doc: PDFKit.PDFDocument, employee: string, candidate: Candi
   doc.text("HOURS", 285, 640).text(hours(totalHours), 466, 640, { width: 74, align: "right" });
   doc.text("EARNINGS", 285, 661).text(dollars(record.calculatedEarnings), 466, 661, { width: 74, align: "right" });
   doc.font("Helvetica-Bold").fontSize(11).text("NET PAY", 285, 685).text(dollars(record.totalPaid), 456, 685, { width: 84, align: "right" });
+  doc.font("Helvetica-Bold").fontSize(10).text("YTD PAID", 285, 707).text(dollars(record.ytdPaid), 456, 707, { width: 84, align: "right" });
 
-  doc.save().strokeColor(LINE).lineWidth(0.75).moveTo(40, 726).lineTo(572, 726).stroke().restore();
-  doc.font("Helvetica").fontSize(7.5).fillColor(MUTED).text(`Source: ${record.sourceFile}`, 40, 736, { width: 390 });
-  doc.text(`Pay period ${date(record.periodStart)} - ${date(record.periodEnd)}`, 382, 736, { width: 190, align: "right" });
+  doc.save().strokeColor(LINE).lineWidth(0.75).moveTo(40, 739).lineTo(572, 739).stroke().restore();
+  doc.font("Helvetica").fontSize(7.5).fillColor(MUTED).text(`Source: ${record.sourceFile}`, 40, 749, { width: 390 });
+  doc.text(`Pay period ${date(record.periodStart)} - ${date(record.periodEnd)}`, 382, 749, { width: 190, align: "right" });
 }
 
-export function generateUploadedPaystubPdf(employee: string, candidate: CandidateDetails, records: PaystubRecord[], rates: PaystubRates = PAY_RATES) {
+export function generateUploadedPaystubPdf(employee: string, candidate: CandidateDetails, records: PaystubRecord[], rates: PaystubRates = PAY_RATES, annualRecords: PaystubRecord[] = records) {
   return new Promise<Buffer>((resolve, reject) => {
     const doc = new PDFDocument({ size: "LETTER", margin: 0, autoFirstPage: false, info: { Title: `${employee} Paystubs` } });
     const chunks: Buffer[] = [];
     doc.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
     doc.on("end", () => resolve(Buffer.concat(chunks)));
     doc.on("error", reject);
-    records.forEach((sourceRecord) => {
+    recordsWithYtdPaid(records, annualRecords).forEach((sourceRecord) => {
+      const recordRates = {
+        regular: sourceRecord.regularRate ?? rates.regular,
+        overtime: sourceRecord.overtimeRate ?? rates.overtime,
+        doubleTime: sourceRecord.doubleTimeRate ?? rates.doubleTime,
+        holiday: sourceRecord.holidayRate ?? rates.holiday,
+      };
       const record = {
         ...sourceRecord,
         calculatedEarnings: Math.round((
-          sourceRecord.regularHours * rates.regular +
-          sourceRecord.overtimeHours * rates.overtime +
-          sourceRecord.doubleTimeHours * rates.doubleTime +
-          sourceRecord.holidayHours * rates.holiday +
+          (sourceRecord.regularEarnings ?? sourceRecord.regularHours * recordRates.regular) +
+          (sourceRecord.overtimeEarnings ?? sourceRecord.overtimeHours * recordRates.overtime) +
+          (sourceRecord.doubleTimeEarnings ?? sourceRecord.doubleTimeHours * recordRates.doubleTime) +
+          (sourceRecord.holidayEarnings ?? sourceRecord.holidayHours * recordRates.holiday) +
           Number.EPSILON
         ) * 100) / 100,
       };
       doc.addPage();
-      drawPaystub(doc, employee, candidate, record, rates);
+      drawPaystub(doc, employee, candidate, record, recordRates);
     });
     doc.end();
   });

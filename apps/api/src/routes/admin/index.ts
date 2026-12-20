@@ -15,7 +15,12 @@ import systemRoutes from "./system";
 import payrollImportsRoutes from "./payrollImports";
 import paystubGeneratorRoutes from "./paystubGenerator";
 
+import customerWorkbookRoutes from "./customerWorkbooks";
+
 const router = express.Router();
+
+// This router scopes auth to its own prefix and must precede legacy global middleware.
+router.use("/", customerWorkbookRoutes);
 
 router.use("/", facilitiesRoutes);
 router.use("/", employeesRoutes);

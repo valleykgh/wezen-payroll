@@ -1,10 +1,69 @@
+import {checkMicrosoftSession} from "../services/microsoftRuntime";
 import { Router } from "express";
+import rateLimit from "express-rate-limit";
 import bcrypt from "bcrypt";
 import { prisma } from "../prisma";
 import { signToken, setAuthCookie, clearAuthCookie } from "../auth";
 import { requireAuth } from "../middleware/authMiddleware";
+import {
+  createOtpAuthUri,
+  createQrDataUrl,
+  decryptTotpSecret,
+  encryptTotpSecret,
+  findRecoveryCodeHash,
+  generateRecoveryCodes,
+  generateTotpSecret,
+  hashRecoveryCode,
+  signMfaChallenge,
+  verifyMfaChallenge,
+  verifyTotp,
+} from "../mfa";
 
 export const authRoutes = Router();
+
+const ADMIN_ROLES = new Set(["SUPER_ADMIN", "PAYROLL_ADMIN", "HR_ADMIN"]);
+const loginRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  message: { error: "Too many login attempts. Please wait and try again." },
+});
+
+type TurnstileResult = {
+  success: boolean;
+  hostname?: string;
+  action?: string;
+  "error-codes"?: string[];
+};
+
+async function verifyPayrollTurnstile(token: string, remoteIp?: string) {
+  const secret = process.env.TURNSTILE_SECRET_KEY;
+  if (!secret) throw new Error("TURNSTILE_SECRET_KEY is not configured");
+
+  const body = new URLSearchParams({
+    secret,
+    response: token,
+  });
+  if (remoteIp) body.set("remoteip", remoteIp);
+
+  const response = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: body.toString(),
+  });
+  if (!response.ok) throw new Error(`Turnstile verification failed (${response.status})`);
+
+  const result = await response.json() as TurnstileResult;
+  return {
+    ...result,
+    success:
+      result.success &&
+      result.action === "payroll_login" &&
+      result.hostname?.toLowerCase() === "payroll.wezenstaffing.com",
+  };
+}
 
 async function notifyStaffingActivation(staffingProfessionalId: string | null | undefined) {
   if (!staffingProfessionalId) return;
@@ -101,7 +160,7 @@ authRoutes.post("/change-password", requireAuth, async (req, res) => {
   }
 });
 
-authRoutes.post("/login", async (req, res) => {
+const loginHandler = async (req: any, res: any) => {
   const { email, password } = req.body || {};
   if (!email || !password) {
     return res.status(400).json({ error: "email and password required" });
@@ -117,6 +176,9 @@ authRoutes.post("/login", async (req, res) => {
       employeeId: true,
       active: true,
       mustChangePassword: true,
+      totpSecretEncrypted: true,
+      totpEnabledAt: true,
+      totpRecoveryCodesHash: true,
     },
   });
 
@@ -125,6 +187,39 @@ authRoutes.post("/login", async (req, res) => {
 
   const ok = await bcrypt.compare(password, user.passwordHash);
   if (!ok) return res.status(401).json({ error: "Invalid credentials" });
+
+  if (ADMIN_ROLES.has(user.role)) {
+    const setupRequired = !user.totpEnabledAt || !user.totpSecretEncrypted;
+    let setup: { qrDataUrl: string; manualKey: string } | undefined;
+
+    if (setupRequired) {
+      const secret = generateTotpSecret();
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          totpSecretEncrypted: encryptTotpSecret(secret),
+          totpEnabledAt: null,
+          totpRecoveryCodesHash: [],
+        },
+      });
+      const uri = createOtpAuthUri(user.email, secret);
+      setup = {
+        qrDataUrl: await createQrDataUrl(uri),
+        manualKey: secret,
+      };
+    }
+
+    return res.json({
+      mfaRequired: true,
+      setupRequired,
+      challengeToken: signMfaChallenge({
+        userId: user.id,
+        role: user.role,
+        setup: setupRequired,
+      }),
+      setup,
+    });
+  }
 
   await prisma.user.update({
     where: { id: user.id },
@@ -147,6 +242,134 @@ authRoutes.post("/login", async (req, res) => {
     },
     mustChangePassword: user.mustChangePassword,
   });
+};
+
+authRoutes.post("/login", loginRateLimiter, loginHandler);
+
+authRoutes.post("/web-login", loginRateLimiter, async (req, res) => {
+  const turnstileToken = String(req.body?.turnstileToken || "").trim();
+  if (!turnstileToken) {
+    return res.status(400).json({ error: "Complete the Cloudflare security verification." });
+  }
+
+  try {
+    const result = await verifyPayrollTurnstile(turnstileToken, req.ip);
+    if (!result.success) {
+      console.warn("PAYROLL WEB LOGIN BLOCKED turnstile", {
+        ip: req.ip,
+        hostname: result.hostname,
+        action: result.action,
+        errors: result["error-codes"],
+      });
+      return res.status(403).json({ error: "Security verification failed. Please try again." });
+    }
+    return loginHandler(req, res);
+  } catch (error) {
+    console.error("POST /api/auth/web-login verification failed:", error);
+    return res.status(500).json({ error: "Security verification is temporarily unavailable." });
+  }
+});
+
+authRoutes.post("/mfa/verify", loginRateLimiter, async (req, res) => {
+  try {
+    const challengeToken = String(req.body?.challengeToken || "");
+    const code = String(req.body?.code || "").trim();
+    const challenge = verifyMfaChallenge(challengeToken);
+
+    if (!challenge || !ADMIN_ROLES.has(challenge.role)) {
+      return res.status(401).json({ error: "The verification session expired. Please sign in again." });
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: challenge.userId },
+      select: {
+        id: true,
+        email: true,
+        role: true,
+        employeeId: true,
+        active: true,
+        mustChangePassword: true,
+        totpSecretEncrypted: true,
+        totpRecoveryCodesHash: true,
+      },
+    });
+
+    if (
+      !user ||
+      !user.active ||
+      !ADMIN_ROLES.has(user.role) ||
+      !user.totpSecretEncrypted
+    ) {
+      return res.status(401).json({ error: "The verification session is no longer valid." });
+    }
+
+    if(challenge.microsoftIdentityId&&!await checkMicrosoftSession(challenge.microsoftIdentityId,challenge.microsoftIdentityVersion||"",user.id))return res.status(403).json({error:"Permission denied. Contact your administrator."});
+    const secret = decryptTotpSecret(user.totpSecretEncrypted);
+    let recoveryCodes: string[] | undefined;
+
+    if (challenge.setup) {
+      if (!verifyTotp(secret, code)) {
+        return res.status(401).json({ error: "That authenticator code is incorrect. Please try again." });
+      }
+      recoveryCodes = generateRecoveryCodes();
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          totpEnabledAt: new Date(),
+          totpRecoveryCodesHash: recoveryCodes.map(hashRecoveryCode),
+        },
+      });
+    } else {
+      const validTotp = verifyTotp(secret, code);
+      const usedRecoveryHash = validTotp
+        ? null
+        : findRecoveryCodeHash(user.totpRecoveryCodesHash, code);
+
+      if (!validTotp && !usedRecoveryHash) {
+        return res.status(401).json({ error: "That authenticator or recovery code is incorrect." });
+      }
+
+      if (usedRecoveryHash) {
+        await prisma.user.update({
+          where: { id: user.id },
+          data: {
+            totpRecoveryCodesHash: user.totpRecoveryCodesHash.filter(
+              (hash) => hash !== usedRecoveryHash
+            ),
+          },
+        });
+      }
+    }
+
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { lastLoginAt: new Date() },
+    });
+
+    const token = signToken({
+      sub: user.id,
+      role: user.role,
+      employeeId: user.employeeId,
+      ...(challenge.microsoftIdentityId?{microsoftIdentityId:challenge.microsoftIdentityId,microsoftIdentityVersion:challenge.microsoftIdentityVersion}:{}),
+    });
+    setAuthCookie(res, token);
+
+    return res.json({
+      token,
+      user: {
+        id: user.id,
+        email: user.email,
+        role: user.role,
+        employeeId: user.employeeId,
+      },
+      mustChangePassword: challenge.microsoftIdentityId?false:user.mustChangePassword,
+      next:challenge.returnTo,
+      recoveryCodes,
+    });
+  } catch (error) {
+    console.error("POST /api/auth/mfa/verify failed:", error);
+    return res.status(500).json({ error: "Failed to verify authenticator code." });
+  }
 });
 
 authRoutes.get("/invite", async (req, res) => {

@@ -25,17 +25,27 @@ export type PaystubRecord = {
   periodStart: Date;
   periodEnd: Date;
   payDate: Date;
+  regularRate?: number;
+  overtimeRate?: number;
+  doubleTimeRate?: number;
+  holidayRate?: number;
   regularHours: number;
   overtimeHours: number;
   doubleTimeHours: number;
   holidayHours: number;
+  regularEarnings?: number;
+  overtimeEarnings?: number;
+  doubleTimeEarnings?: number;
+  holidayEarnings?: number;
   previousPayment: number;
   actualPayment: number;
   totalPaid: number;
   calculatedEarnings: number;
 };
 
-type ParsedPayroll = {
+export type PaystubRecordWithYtd = PaystubRecord & { ytdPaid: number };
+
+export type ParsedPayroll = {
   employees: string[];
   records: PaystubRecord[];
   warnings: string[];
@@ -113,6 +123,7 @@ export async function parsePayrollWorkbooks(files: UploadedWorkbook[]): Promise<
       employeeNames.set(key, employee);
       let record = byEmployee.get(key);
       if (!record) {
+        const baseRate = numericCell(row.getCell(4)) || PAY_RATES.regular;
         record = {
           sourceFile: file.originalname,
           employee,
@@ -120,10 +131,18 @@ export async function parsePayrollWorkbooks(files: UploadedWorkbook[]): Promise<
           periodStart: safeDate(periodStart),
           periodEnd: safeDate(periodEnd),
           payDate: addDays(periodEnd, 5),
+          regularRate: baseRate,
+          overtimeRate: baseRate * 1.5,
+          doubleTimeRate: baseRate * 2,
+          holidayRate: baseRate * 1.5,
           regularHours: 0,
           overtimeHours: 0,
           doubleTimeHours: 0,
           holidayHours: 0,
+          regularEarnings: 0,
+          overtimeEarnings: 0,
+          doubleTimeEarnings: 0,
+          holidayEarnings: 0,
           previousPayment: 0,
           actualPayment: 0,
           totalPaid: 0,
@@ -132,24 +151,38 @@ export async function parsePayrollWorkbooks(files: UploadedWorkbook[]): Promise<
         byEmployee.set(key, record);
       }
 
-      record.regularHours += numericCell(row.getCell(6));
-      record.overtimeHours += numericCell(row.getCell(7));
-      record.doubleTimeHours += numericCell(row.getCell(8));
-      record.holidayHours += numericCell(row.getCell(9));
+      const baseRate = numericCell(row.getCell(4)) || PAY_RATES.regular;
+      const regularHours = numericCell(row.getCell(6));
+      const overtimeHours = numericCell(row.getCell(7));
+      const doubleTimeHours = numericCell(row.getCell(8));
+      const holidayHours = numericCell(row.getCell(9));
+      record.regularHours += regularHours;
+      record.overtimeHours += overtimeHours;
+      record.doubleTimeHours += doubleTimeHours;
+      record.holidayHours += holidayHours;
+      record.regularEarnings = (record.regularEarnings || 0) + regularHours * baseRate;
+      record.overtimeEarnings = (record.overtimeEarnings || 0) + overtimeHours * baseRate * 1.5;
+      record.doubleTimeEarnings = (record.doubleTimeEarnings || 0) + doubleTimeHours * baseRate * 2;
+      record.holidayEarnings = (record.holidayEarnings || 0) + holidayHours * baseRate * 1.5;
       record.previousPayment += numericCell(row.getCell(11));
       record.actualPayment += numericCell(row.getCell(14));
       if (!record.facility) record.facility = String(row.getCell(3).text || "").trim();
     }
 
     for (const record of byEmployee.values()) {
+      record.regularEarnings = money(record.regularEarnings || 0);
+      record.overtimeEarnings = money(record.overtimeEarnings || 0);
+      record.doubleTimeEarnings = money(record.doubleTimeEarnings || 0);
+      record.holidayEarnings = money(record.holidayEarnings || 0);
+      record.regularRate = money(record.regularHours ? record.regularEarnings / record.regularHours : record.regularRate || PAY_RATES.regular);
+      record.overtimeRate = money(record.overtimeHours ? record.overtimeEarnings / record.overtimeHours : record.regularRate * 1.5);
+      record.doubleTimeRate = money(record.doubleTimeHours ? record.doubleTimeEarnings / record.doubleTimeHours : record.regularRate * 2);
+      record.holidayRate = money(record.holidayHours ? record.holidayEarnings / record.holidayHours : record.regularRate * 1.5);
       record.previousPayment = money(record.previousPayment);
       record.actualPayment = money(record.actualPayment);
       record.totalPaid = money(record.previousPayment + record.actualPayment);
       record.calculatedEarnings = money(
-        record.regularHours * PAY_RATES.regular +
-          record.overtimeHours * PAY_RATES.overtime +
-          record.doubleTimeHours * PAY_RATES.doubleTime +
-          record.holidayHours * PAY_RATES.holiday,
+        record.regularEarnings + record.overtimeEarnings + record.doubleTimeEarnings + record.holidayEarnings,
       );
       records.push(record);
     }
@@ -195,6 +228,20 @@ export function summarize(records: PaystubRecord[]) {
       totalPaid: 0,
     },
   );
+}
+
+export function recordsWithYtdPaid(records: PaystubRecord[], annualRecords: PaystubRecord[] = records): PaystubRecordWithYtd[] {
+  return [...records]
+    .sort((a, b) => a.periodEnd.getTime() - b.periodEnd.getTime() || a.sourceFile.localeCompare(b.sourceFile))
+    .map((record) => {
+      const year = record.periodEnd.getUTCFullYear();
+      const ytdPaid = money(annualRecords.reduce((total, annualRecord) => {
+        const isSameYear = annualRecord.periodEnd.getUTCFullYear() === year;
+        const isThroughPaystub = annualRecord.periodEnd.getTime() <= record.periodEnd.getTime();
+        return total + (isSameYear && isThroughPaystub ? annualRecord.totalPaid : 0);
+      }, 0));
+      return { ...record, ytdPaid };
+    });
 }
 
 function templatePath(): string {
@@ -247,6 +294,7 @@ export async function generatePaystubWorkbook(
   year: number,
   records: PaystubRecord[],
   candidate: CandidateDetails,
+  annualRecords: PaystubRecord[] = records,
 ): Promise<Buffer> {
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.readFile(templatePath());
@@ -257,6 +305,7 @@ export async function generatePaystubWorkbook(
     if (sheet.name !== "PAYSTUB") workbook.removeWorksheet(sheet.id);
   }
   template.state = "hidden";
+  const ytdRecords = recordsWithYtdPaid(records, annualRecords);
 
   const summary = workbook.addWorksheet("Summary");
   summary.columns = [
@@ -264,6 +313,7 @@ export async function generatePaystubWorkbook(
     { header: "Pay Period End", key: "periodEnd", width: 18 },
     { header: "Pay Date", key: "payDate", width: 18 },
     { header: "Facility", key: "facility", width: 34 },
+    { header: "Regular Rate", key: "regularRate", width: 15 },
     { header: "Regular Hours", key: "regularHours", width: 15 },
     { header: "OT Hours", key: "overtimeHours", width: 12 },
     { header: "Double Hours", key: "doubleTimeHours", width: 14 },
@@ -272,19 +322,21 @@ export async function generatePaystubWorkbook(
     { header: "Column K", key: "previousPayment", width: 14 },
     { header: "Column N", key: "actualPayment", width: 14 },
     { header: "Total Paid (K+N)", key: "totalPaid", width: 18 },
+    { header: "YTD Paid", key: "ytdPaid", width: 18 },
     { header: "Source File", key: "sourceFile", width: 42 },
   ];
   summary.getRow(1).font = { bold: true, color: { argb: "FFFFFFFF" } };
   summary.getRow(1).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF123A5A" } };
   summary.views = [{ state: "frozen", ySplit: 1 }];
-  records.forEach((record) => summary.addRow(record));
+  ytdRecords.forEach((record) => summary.addRow(record));
   summary.getColumn("periodStart").numFmt = "mmmm d, yyyy";
   summary.getColumn("periodEnd").numFmt = "mmmm d, yyyy";
   summary.getColumn("payDate").numFmt = "mmmm d, yyyy";
-  for (const key of ["calculatedEarnings", "previousPayment", "actualPayment", "totalPaid"]) summary.getColumn(key).numFmt = "$#,##0.00";
-  summary.autoFilter = { from: "A1", to: "M1" };
+  summary.getColumn("regularRate").numFmt = "$#,##0.00";
+  for (const key of ["calculatedEarnings", "previousPayment", "actualPayment", "totalPaid", "ytdPaid"]) summary.getColumn(key).numFmt = "$#,##0.00";
+  summary.autoFilter = { from: "A1", to: "O1" };
 
-  records.forEach((record, index) => {
+  ytdRecords.forEach((record, index) => {
     const name = `PP-${record.periodEnd.toISOString().slice(0, 10)}${index ? `-${index + 1}` : ""}`.slice(0, 31);
     const sheet = cloneTemplate(workbook, template, name);
     sheet.getCell("D12").value = employee;
@@ -296,15 +348,15 @@ export async function generatePaystubWorkbook(
     sheet.getCell("H16").value = record.payDate;
     sheet.getCell("H16").numFmt = "mmmm d, yyyy";
     const entries = [
-      [23, PAY_RATES.regular, record.regularHours],
-      [24, PAY_RATES.overtime, record.overtimeHours],
-      [25, PAY_RATES.doubleTime, record.doubleTimeHours],
-      [26, PAY_RATES.holiday, record.holidayHours],
+      [23, record.regularRate ?? PAY_RATES.regular, record.regularHours, record.regularEarnings],
+      [24, record.overtimeRate ?? PAY_RATES.overtime, record.overtimeHours, record.overtimeEarnings],
+      [25, record.doubleTimeRate ?? PAY_RATES.doubleTime, record.doubleTimeHours, record.doubleTimeEarnings],
+      [26, record.holidayRate ?? PAY_RATES.holiday, record.holidayHours, record.holidayEarnings],
     ];
-    entries.forEach(([row, rate, hours]) => {
+    entries.forEach(([row, rate, hours, earnings]) => {
       sheet.getCell(`E${row}`).value = rate;
       sheet.getCell(`F${row}`).value = hours;
-      sheet.getCell(`G${row}`).value = { formula: `E${row}*F${row}`, result: money(rate * hours) };
+      sheet.getCell(`G${row}`).value = { formula: `E${row}*F${row}`, result: money(earnings ?? rate * hours) };
     });
     for (let row = 29; row <= 33; row += 1) sheet.getCell(`G${row}`).value = 0;
     sheet.getCell("G37").value = { formula: "SUM(F23:F26)", result: record.regularHours + record.overtimeHours + record.doubleTimeHours + record.holidayHours };
@@ -312,7 +364,13 @@ export async function generatePaystubWorkbook(
     sheet.getCell("G39").value = { formula: "SUM(G29:G33)", result: 0 };
     sheet.getCell("G40").value = record.totalPaid;
     sheet.getCell("G40").note = "Actual total paid from the source payroll workbook: Column K + Column N.";
-    sheet.pageSetup.printArea = "A1:H40";
+    sheet.getCell("C41").value = "YTD PAID";
+    sheet.getCell("C41").style = { ...sheet.getCell("C40").style };
+    sheet.getCell("G41").value = record.ytdPaid;
+    sheet.getCell("G41").style = { ...sheet.getCell("G40").style };
+    sheet.getCell("G41").numFmt = '"$"#,##0.00';
+    sheet.getCell("G41").note = "Cumulative paid amount from January 1 through this pay period, based on the annual OneDrive payroll index.";
+    sheet.pageSetup.printArea = "A1:H41";
   });
 
   workbook.removeWorksheet(template.id);

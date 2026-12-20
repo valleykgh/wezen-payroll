@@ -34,7 +34,15 @@ export type AuthMeResponse = {
 };
 
 export type LoginResponse = {
-  data: StaffingUser;
+  data?: StaffingUser;
+  mfaRequired?: boolean;
+  setupRequired?: boolean;
+  challengeToken?: string;
+  setup?: {
+    qrDataUrl: string;
+    manualKey: string;
+  };
+  recoveryCodes?: string[];
 };
 
 async function parseResponse<T>(res: Response): Promise<T> {
@@ -47,17 +55,35 @@ async function parseResponse<T>(res: Response): Promise<T> {
   return text ? JSON.parse(text) : ({} as T);
 }
 
-export async function loginRequest(email: string, password: string) {
-  const res = await fetch(`${STAFFING_API_BASE_URL}/api/auth/login`, {
+export async function loginRequest(
+  email: string,
+  password: string,
+  turnstileToken: string,
+  portal?: 'professional' | 'facility' | 'admin'
+) {
+  const res = await fetch(`${STAFFING_API_BASE_URL}/api/auth/web-login`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
     },
     credentials: 'include',
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify({ email, password, turnstileToken, portal }),
   });
 
 return parseResponse<LoginResponse>(res);
+}
+
+export async function verifyMfaRequest(challengeToken: string, code: string) {
+  const res = await fetch(`${STAFFING_API_BASE_URL}/api/auth/mfa/verify`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    credentials: 'include',
+    body: JSON.stringify({ challengeToken, code }),
+  });
+
+  return parseResponse<LoginResponse>(res);
 }
 
 export async function logoutRequest() {
@@ -95,6 +121,8 @@ export async function registerProfessionalRequest(payload: {
   state?: string;
   zipCode?: string;
   turnstileToken: string;
+  website: string;
+  formStartedAt: number;
 }) {
   const res = await fetch(`${STAFFING_API_BASE_URL}/api/auth/register-professional`, {
     method: 'POST',

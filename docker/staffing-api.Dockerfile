@@ -21,6 +21,10 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=4001
 
+# Used only when an emailed facility document package exceeds the attachment
+# limit. Ghostscript recompresses scan-heavy PDFs before the ZIP is created.
+RUN apk add --no-cache ghostscript
+
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/prisma ./prisma

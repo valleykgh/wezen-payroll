@@ -25,20 +25,24 @@ staffingIntegrationRoutes.post("/staffing/employee", async (req, res) => {
     if (ssnLast4 && !/^\d{4}$/.test(ssnLast4)) return res.status(400).json({ error: "ssnLast4 must contain four digits" });
     if (!Number.isInteger(hourlyRateCents) || hourlyRateCents < 0) return res.status(400).json({ error: "hourlyRateCents must be a nonnegative integer" });
 
+    // Staffing does not currently send SSN data.  Do not erase a value that
+    // payroll staff entered directly when an existing worker is synchronized.
+    const staffingProfileUpdate: any = {
+      legalName,
+      employeeCode,
+      hourlyRateCents,
+      active: true,
+      addressLine1: String(req.body?.addressLine1 || "").trim() || null,
+      addressLine2: String(req.body?.addressLine2 || "").trim() || null,
+      city: String(req.body?.city || "").trim() || null,
+      state: String(req.body?.state || "").trim() || null,
+      zip: String(req.body?.zip || "").replace(/\D/g, "") || null,
+    };
+    if (ssnLast4) staffingProfileUpdate.ssnLast4 = ssnLast4;
+
     const employee = await prisma.employee.upsert({
       where: { email },
-      update: {
-        legalName,
-        employeeCode,
-        hourlyRateCents,
-        active: true,
-        addressLine1: String(req.body?.addressLine1 || "").trim() || null,
-        addressLine2: String(req.body?.addressLine2 || "").trim() || null,
-        city: String(req.body?.city || "").trim() || null,
-        state: String(req.body?.state || "").trim() || null,
-        zip: String(req.body?.zip || "").replace(/\D/g, "") || null,
-        ssnLast4: ssnLast4 || null,
-      },
+      update: staffingProfileUpdate,
       create: {
         email,
         legalName,

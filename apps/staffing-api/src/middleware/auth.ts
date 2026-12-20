@@ -1,3 +1,4 @@
+import {checkMicrosoftSession} from '../services/microsoftRuntime.js';
 import type { NextFunction, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 
@@ -5,6 +6,8 @@ type AppRole = 'PROFESSIONAL' | 'FACILITY_ADMIN' | 'FACILITY_STAFF' | 'INTERNAL_
 
 export type AuthUser = {
   userId: string;
+  microsoftIdentityId?: string;
+  microsoftIdentityVersion?: string;
   role: AppRole;
 };
 
@@ -37,6 +40,7 @@ export function readAuthUser(req: Request): AuthUser | null {
 
     const decoded = jwt.verify(token, secret) as AuthUser;
 
+    if((decoded as any)?.purpose)return null;
     if (!decoded?.userId || !decoded?.role) {
       return null;
     }
@@ -44,14 +48,17 @@ export function readAuthUser(req: Request): AuthUser | null {
     return {
       userId: decoded.userId,
       role: decoded.role,
+      microsoftIdentityId:decoded.microsoftIdentityId,
+      microsoftIdentityVersion:decoded.microsoftIdentityVersion,
     };
   } catch {
     return null;
   }
 }
 
-export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
-  const authUser = readAuthUser(req);
+async function currentAuthUser(req:Request):Promise<AuthUser|null>{const user=readAuthUser(req);if(!user?.microsoftIdentityId)return user;const binding=await checkMicrosoftSession(user.microsoftIdentityId,user.microsoftIdentityVersion||'',user.userId);return binding?{...user,role:binding.role as AppRole}:null;}
+export async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  const authUser = await currentAuthUser(req);
 
   if (!authUser) {
     return res.status(401).json({ error: 'Unauthorized' });
@@ -62,8 +69,8 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
 }
 
 export function requireRole(...roles: AppRole[]) {
-  return (req: AuthedRequest, res: Response, next: NextFunction) => {
-    const authUser = readAuthUser(req);
+  return async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    const authUser = await currentAuthUser(req);
 
     if (!authUser) {
       return res.status(401).json({ error: 'Unauthorized' });

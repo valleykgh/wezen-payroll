@@ -9,6 +9,8 @@ node_modules
 # next build
 .next
 apps/frontend/.next
+**/.next
+**/.next-*
 
 # dist builds
 dist

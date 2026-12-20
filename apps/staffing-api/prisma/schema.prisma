@@ -47,6 +47,7 @@ enum RequestStatus {
 }
 
 enum DocumentCategory {
+  ACH
   LICENSE
   CPR
   PHYSICAL
@@ -83,6 +84,18 @@ enum NotificationType {
   DOCUMENT_REJECTED
   DNR_BLOCK
   GENERAL
+  ACH_ENROLLMENT_REQUESTED
+  ACH_ENROLLMENT_SUBMITTED
+  ACH_ENROLLMENT_UPDATE_REQUESTED
+}
+
+enum AchEnrollmentStatus {
+  NOT_REQUESTED
+  REQUESTED
+  SUBMITTED
+  VERIFIED
+  REJECTED
+  UPDATE_REQUESTED
 }
 
 enum StorageProvider {
@@ -91,7 +104,8 @@ enum StorageProvider {
 }
 
 model User {
-  workerCode                 String?   @unique
+  microsoftAdminIdentity MicrosoftAdminIdentity?
+  workerCode                 String?  @unique
   id                         String   @id @default(cuid())
   email                      String   @unique
   passwordHash               String?
@@ -107,25 +121,32 @@ model User {
   notifyAgreementSigned      Boolean  @default(true)
   notifyWorkerReadyForReview Boolean  @default(true)
   appNotificationsEnabled    Boolean  @default(true)
+  totpSecretEncrypted        String?
+  totpEnabledAt              DateTime?
+  totpRecoveryCodesHash      String[] @default([])
   createdAt                  DateTime @default(now())
   updatedAt                  DateTime @updatedAt
 
-  facilityAdmin       FacilityAdmin?
-  facilityStaff       FacilityStaff?
-  professional        ProfessionalProfile?
-  uploadedDocs        ProfessionalDocument[] @relation("UploadedBy")
-  adminNotifications  AdminNotification[]
-  deviceTokens        UserDeviceToken[]
-  auditLogs           AdminAuditLog[]        @relation("AdminAuditActor")
-  passwordResetTokens PasswordResetToken[]
+  facilityAdmin               FacilityAdmin?
+  facilityStaff               FacilityStaff?
+  professional                ProfessionalProfile?
+  uploadedDocs                ProfessionalDocument[]   @relation("UploadedBy")
+  adminNotifications          AdminNotification[]
+  deviceTokens                UserDeviceToken[]
+  auditLogs                   AdminAuditLog[]          @relation("AdminAuditActor")
+  schedulingProposals         SchedulingProposal[]     @relation("SchedulingProposalCreator")
+  reviewedSchedulingProposals SchedulingProposal[]     @relation("SchedulingProposalReviewer")
+  coverageCandidateChecks     CoverageCandidateCheck[]
+  passwordResetTokens         PasswordResetToken[]
+  achAuditEvents              AchAuditEvent[]       @relation("AchAuditActor")
 }
 
 model Facility {
-  integrations            FacilityIntegration[]
-  workerExternalMappings  WorkerExternalMapping[]
-  externalWorkers         FacilityExternalWorker[]
-  timecards               ShiftTimecard[]
-  id                       String   @id @default(cuid())
+  integrations             FacilityIntegration[]
+  workerExternalMappings   WorkerExternalMapping[]
+  externalWorkers          FacilityExternalWorker[]
+  timecards                ShiftTimecard[]
+  id                       String                   @id @default(cuid())
   name                     String
   facilityType             String?
   addressLine1             String?
@@ -140,25 +161,28 @@ model Facility {
   defaultCnaRateCents      Int?
   defaultLvnRateCents      Int?
   defaultRnRateCents       Int?
-  allowRateOverride        Boolean  @default(false)
-  defaultAmStartTimeLabel  String?  @default("7:00 AM")
-  defaultAmEndTimeLabel    String?  @default("3:30 PM")
-  defaultPmStartTimeLabel  String?  @default("3:00 PM")
-  defaultPmEndTimeLabel    String?  @default("11:30 PM")
-  defaultNocStartTimeLabel String?  @default("11:00 PM")
-  defaultNocEndTimeLabel   String?  @default("7:30 AM")
-  isActive                 Boolean  @default(true)
-  createdAt                DateTime @default(now())
-  updatedAt                DateTime @updatedAt
+  allowRateOverride        Boolean                  @default(false)
+  defaultAmStartTimeLabel  String?                  @default("7:00 AM")
+  defaultAmEndTimeLabel    String?                  @default("3:30 PM")
+  defaultPmStartTimeLabel  String?                  @default("3:00 PM")
+  defaultPmEndTimeLabel    String?                  @default("11:30 PM")
+  defaultNocStartTimeLabel String?                  @default("11:00 PM")
+  defaultNocEndTimeLabel   String?                  @default("7:30 AM")
+  isActive                 Boolean                  @default(true)
+  createdAt                DateTime                 @default(now())
+  updatedAt                DateTime                 @updatedAt
 
-  admins           FacilityAdmin[]
-  staff            FacilityStaff[]
-  notifications    FacilityNotification[]
-  shiftInvitations ShiftInvitation[]
-  shifts           Shift[]
-  requirements     FacilityRequirement[]
-  facilityDnrs     FacilityDnr[]
-  invites          FacilityInvite[]
+  admins                  FacilityAdmin[]
+  staff                   FacilityStaff[]
+  notifications           FacilityNotification[]
+  shiftInvitations        ShiftInvitation[]
+  shifts                  Shift[]
+  requirements            FacilityRequirement[]
+  facilityDnrs            FacilityDnr[]
+  invites                 FacilityInvite[]
+  schedulingAvailability  SchedulingAvailability[]
+  coverageCandidateChecks CoverageCandidateCheck[]
+  schedulingProposals     SchedulingProposal[]
 }
 
 model FacilityAdmin {
@@ -186,12 +210,12 @@ model FacilityStaff {
 }
 
 model ProfessionalProfile {
-  workerExternalMappings  WorkerExternalMapping[]
-  externalWorkers         FacilityExternalWorker[]
-  timeExports             ShiftTimeExport[]
-  timecards               ShiftTimecard[]
-  id                        String        @id @default(cuid())
-  userId                    String        @unique
+  workerExternalMappings    WorkerExternalMapping[]
+  externalWorkers           FacilityExternalWorker[]
+  timeExports               ShiftTimeExport[]
+  timecards                 ShiftTimecard[]
+  id                        String                   @id @default(cuid())
+  userId                    String                   @unique
   role                      ClinicianRole
   addressLine1              String?
   addressLine2              String?
@@ -199,32 +223,35 @@ model ProfessionalProfile {
   state                     String?
   zipCode                   String?
   ssnLast4                  String?
-  maxDistanceMiles          Int?          @default(25)
-  openShiftAlertsEnabled    Boolean       @default(false)
-  openShiftAlertRadiusMiles Int?          @default(50)
+  maxDistanceMiles          Int?                     @default(25)
+  openShiftAlertsEnabled    Boolean                  @default(false)
+  openShiftAlertRadiusMiles Int?                     @default(50)
   hourlyRateCents           Int?
   regularPayRateCents       Int?
   overtimePayRateCents      Int?
   doublePayRateCents        Int?
   bio                       String?
-  onboardingStatus          String?       @default("PENDING")
-  approvedByWezen           Boolean       @default(false)
-  isTestAccount             Boolean       @default(false)
+  onboardingStatus          String?                  @default("PENDING")
+  approvedByWezen           Boolean                  @default(false)
+  isTestAccount             Boolean                  @default(false)
   payrollActivationSentAt   DateTime?
   payrollActivatedAt        DateTime?
   latitude                  Float?
   longitude                 Float?
-  createdAt                 DateTime      @default(now())
-  updatedAt                 DateTime      @updatedAt
+  createdAt                 DateTime                 @default(now())
+  updatedAt                 DateTime                 @updatedAt
 
-  user             User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
-  documents        ProfessionalDocument[]
-  requests         ShiftRequest[]
-  agreements       ProfessionalAgreement[]
-  facilityDnrs     FacilityDnr[]
-  notifications    WorkerNotification[]
-  shiftInvitations ShiftInvitation[]
-  availabilities   WorkerAvailability[]
+  user                    User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  documents               ProfessionalDocument[]
+  requests                ShiftRequest[]
+  agreements              ProfessionalAgreement[]
+  facilityDnrs            FacilityDnr[]
+  notifications           WorkerNotification[]
+  shiftInvitations        ShiftInvitation[]
+  availabilities          WorkerAvailability[]
+  schedulingAvailability  SchedulingAvailability[]
+  coverageCandidateChecks CoverageCandidateCheck[]
+  achEnrollments          AchEnrollment[]
 }
 
 model ProfessionalDocument {
@@ -250,6 +277,42 @@ model ProfessionalDocument {
   uploadedBy   User?               @relation("UploadedBy", fields: [uploadedByUserId], references: [id], onDelete: SetNull)
 }
 
+model AchEnrollment {
+  id                    String              @id @default(cuid())
+  professionalId        String
+  status                AchEnrollmentStatus @default(NOT_REQUESTED)
+  requestedAt      DateTime?
+  submittedAt      DateTime?
+  verifiedAt       DateTime?
+  verifiedByUserId String?
+  rejectedAt       DateTime?
+  rejectionReason  String?
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+
+  professional ProfessionalProfile @relation(fields: [professionalId], references: [id], onDelete: Cascade)
+  auditEvents  AchAuditEvent[]
+
+  @@unique([professionalId])
+  @@index([status])
+}
+
+model AchAuditEvent {
+  id             String   @id @default(cuid())
+  enrollmentId   String
+  actorUserId    String?
+  action         String
+  metadataJson   Json?
+  ipAddress      String?
+  userAgent      String?
+  createdAt      DateTime @default(now())
+
+  enrollment AchEnrollment @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
+  actor      User?         @relation("AchAuditActor", fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([enrollmentId, createdAt])
+}
+
 model FacilityRequirement {
   id         String           @id @default(cuid())
   facilityId String
@@ -261,32 +324,32 @@ model FacilityRequirement {
 }
 
 model ProfessionalAgreement {
-  id             String          @id @default(cuid())
-  professionalId String
-  agreementType  AgreementType   @default(ICA)
-  status         AgreementStatus @default(NOT_STARTED)
-  signedAt       DateTime?
-  signerName     String?
-  signerEmail    String?
-  sentAt         DateTime?
-  sentByUserId   String?
-  roleSnapshot   String?
-  templateVersion String?
+  id                   String          @id @default(cuid())
+  professionalId       String
+  agreementType        AgreementType   @default(ICA)
+  status               AgreementStatus @default(NOT_STARTED)
+  signedAt             DateTime?
+  signerName           String?
+  signerEmail          String?
+  sentAt               DateTime?
+  sentByUserId         String?
+  roleSnapshot         String?
+  templateVersion      String?
   unsignedDocumentHash String?
-  regularPayRateCents Int?
+  regularPayRateCents  Int?
   overtimePayRateCents Int?
-  doublePayRateCents Int?
-  consentText    String?
-  signatureMethod String?
-  signerIp       String?
-  signerUserAgent String?
+  doublePayRateCents   Int?
+  consentText          String?
+  signatureMethod      String?
+  signerIp             String?
+  signerUserAgent      String?
   signedDocumentItemId String?
   signedDocumentWebUrl String?
-  signedDocumentName String?
-  signedDocumentHash String?
-  auditTrailJson Json?
-  createdAt      DateTime        @default(now())
-  updatedAt      DateTime        @updatedAt
+  signedDocumentName   String?
+  signedDocumentHash   String?
+  auditTrailJson       Json?
+  createdAt            DateTime        @default(now())
+  updatedAt            DateTime        @updatedAt
 
   professional ProfessionalProfile @relation(fields: [professionalId], references: [id], onDelete: Cascade)
 
@@ -307,28 +370,29 @@ model WorkerNotification {
 }
 
 model Shift {
-  timeExports ShiftTimeExport[]
-  timecards   ShiftTimecard[]
-  id                  String        @id @default(cuid())
+  timeExports         ShiftTimeExport[]
+  timecards           ShiftTimecard[]
+  id                  String            @id @default(cuid())
   facilityId          String
   role                ClinicianRole
   shiftType           ShiftType
   date                DateTime
   startTimeLabel      String
   endTimeLabel        String
-  workersNeeded       Int           @default(1)
+  workersNeeded       Int               @default(1)
   specialInstructions String?
   payRateCents        Int?
-  status              ShiftStatus   @default(OPEN)
-  createdAt           DateTime      @default(now())
-  updatedAt           DateTime      @updatedAt
+  status              ShiftStatus       @default(OPEN)
+  createdAt           DateTime          @default(now())
+  updatedAt           DateTime          @updatedAt
 
-  facility              Facility          @relation(fields: [facilityId], references: [id], onDelete: Cascade)
+  facility              Facility             @relation(fields: [facilityId], references: [id], onDelete: Cascade)
   requests              ShiftRequest[]
   invitations           ShiftInvitation[]
   adminOverrideReason   String?
   adminOverrideByUserId String?
   adminOverrideAt       DateTime?
+  schedulingProposals   SchedulingProposal[]
 }
 
 model ShiftRequest {
@@ -486,6 +550,106 @@ model AdminAuditLog {
   @@index([createdAt])
 }
 
+model SchedulingImport {
+  id             String   @id @default(cuid())
+  workbookName   String
+  workbookItemId String?
+  sourceUser     String?
+  status         String
+  sheetNames     Json?
+  rowCount       Int      @default(0)
+  warningCount   Int      @default(0)
+  warningsJson   Json?
+  importedById   String?
+  importedAt     DateTime @default(now())
+
+  availability SchedulingAvailability[]
+
+  @@index([importedAt])
+  @@index([status])
+}
+
+model SchedulingAvailability {
+  id             String    @id @default(cuid())
+  importId       String
+  facilityId     String?
+  sheetName      String
+  candidateName  String
+  clinicianRole  String?
+  shiftType      ShiftType
+  shiftTimeLabel String?
+  date           DateTime
+  status         String
+  rawValue       String?
+  fillColor      String?
+  note           String?
+  sourceCell     String
+  sourceRow      Int
+  sourceColumn   Int
+  professionalId String?
+  createdAt      DateTime  @default(now())
+
+  import       SchedulingImport     @relation(fields: [importId], references: [id], onDelete: Cascade)
+  facility     Facility?            @relation(fields: [facilityId], references: [id], onDelete: SetNull)
+  professional ProfessionalProfile? @relation(fields: [professionalId], references: [id], onDelete: SetNull)
+
+  @@index([facilityId, date, shiftType])
+  @@index([candidateName])
+  @@index([importId])
+}
+
+model SchedulingProposal {
+  id             String        @id @default(cuid())
+  facilityId     String
+  shiftId        String?
+  createdById    String
+  reviewedById   String?
+  status         String        @default("PENDING_REVIEW")
+  requestText    String?
+  shiftDate      DateTime
+  shiftType      ShiftType
+  clinicianRole  ClinicianRole
+  workersNeeded  Int           @default(1)
+  candidateData  Json
+  sourceImportId String?
+  reviewNote     String?
+  reviewedAt     DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  facility        Facility                 @relation(fields: [facilityId], references: [id], onDelete: Cascade)
+  shift           Shift?                   @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  createdBy       User                     @relation("SchedulingProposalCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  reviewedBy      User?                    @relation("SchedulingProposalReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  candidateChecks CoverageCandidateCheck[]
+
+  @@index([facilityId, shiftDate])
+  @@index([status, createdAt])
+}
+
+model CoverageCandidateCheck {
+  id             String    @id @default(cuid())
+  proposalId     String
+  professionalId String
+  candidateName  String
+  status         String    @default("PENDING")
+  sourceCell     String?
+  sentAt         DateTime  @default(now())
+  respondedAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  proposal     SchedulingProposal  @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+  professional ProfessionalProfile @relation(fields: [professionalId], references: [id], onDelete: Cascade)
+  user         User?               @relation(fields: [userId], references: [id])
+  userId       String?
+  facility     Facility?           @relation(fields: [facilityId], references: [id])
+  facilityId   String?
+
+  @@unique([proposalId, professionalId])
+  @@index([professionalId, status])
+  @@index([proposalId])
+}
 
 enum IntegrationProvider {
   UKG_READY
@@ -503,10 +667,10 @@ enum IntegrationStatus {
 }
 
 model FacilityIntegration {
-  id                String               @id @default(cuid())
-  facilityId        String
-  provider          IntegrationProvider
-  status            IntegrationStatus    @default(INACTIVE)
+  id         String              @id @default(cuid())
+  facilityId String
+  provider   IntegrationProvider
+  status     IntegrationStatus   @default(INACTIVE)
 
   externalSystemName String?
   apiBaseUrl         String?
@@ -514,71 +678,71 @@ model FacilityIntegration {
   encryptedSecret    String?
   configJson         Json?
 
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
-  facility          Facility @relation(fields: [facilityId], references: [id], onDelete: Cascade)
+  facility Facility @relation(fields: [facilityId], references: [id], onDelete: Cascade)
 
-  syncLogs          IntegrationSyncLog[]
+  syncLogs IntegrationSyncLog[]
 
   @@index([facilityId])
 }
 
 model IntegrationSyncLog {
-  id                    String   @id @default(cuid())
+  id String @id @default(cuid())
 
   facilityIntegrationId String
   syncType              String
   status                String
 
-  requestPayload        Json?
-  responsePayload       Json?
-  errorMessage          String?
+  requestPayload  Json?
+  responsePayload Json?
+  errorMessage    String?
 
-  createdAt             DateTime @default(now())
+  createdAt DateTime @default(now())
 
-  facilityIntegration   FacilityIntegration @relation(fields: [facilityIntegrationId], references: [id], onDelete: Cascade)
+  facilityIntegration FacilityIntegration @relation(fields: [facilityIntegrationId], references: [id], onDelete: Cascade)
 
   @@index([facilityIntegrationId])
   @@index([createdAt])
 }
 
 model WorkerExternalMapping {
-  id                    String   @id @default(cuid())
+  id String @id @default(cuid())
 
-  professionalId        String
-  facilityId            String
+  professionalId String
+  facilityId     String
 
-  externalEmployeeId    String
-  externalDepartmentId  String?
-  externalCostCenter    String?
+  externalEmployeeId   String
+  externalDepartmentId String?
+  externalCostCenter   String?
 
-  createdAt             DateTime @default(now())
-  updatedAt             DateTime @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
-  professional          ProfessionalProfile @relation(fields: [professionalId], references: [id], onDelete: Cascade)
-  facility              Facility @relation(fields: [facilityId], references: [id], onDelete: Cascade)
+  professional ProfessionalProfile @relation(fields: [professionalId], references: [id], onDelete: Cascade)
+  facility     Facility            @relation(fields: [facilityId], references: [id], onDelete: Cascade)
 
   @@unique([professionalId, facilityId])
   @@index([externalEmployeeId])
 }
 
 model ShiftTimeExport {
-  id                    String   @id @default(cuid())
+  id String @id @default(cuid())
 
-  shiftId               String
-  professionalId        String
+  shiftId        String
+  professionalId String
 
-  exported              Boolean  @default(false)
-  exportedAt            DateTime?
+  exported   Boolean   @default(false)
+  exportedAt DateTime?
 
-  exportType            String?
-  externalReference     String?
+  exportType        String?
+  externalReference String?
 
-  createdAt             DateTime @default(now())
+  createdAt DateTime @default(now())
 
-  professional          ProfessionalProfile @relation(fields: [professionalId], references: [id], onDelete: Cascade)
-  shift                 Shift @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  professional ProfessionalProfile @relation(fields: [professionalId], references: [id], onDelete: Cascade)
+  shift        Shift               @relation(fields: [shiftId], references: [id], onDelete: Cascade)
 
   @@index([professionalId])
   @@index([shiftId])
@@ -586,37 +750,37 @@ model ShiftTimeExport {
 }
 
 model ShiftTimecard {
-  id                    String   @id @default(cuid())
+  id String @id @default(cuid())
 
-  shiftId               String
-  professionalId        String
-  facilityId            String
+  shiftId        String
+  professionalId String
+  facilityId     String
 
-  clockInAt             DateTime?
-  clockOutAt            DateTime?
+  clockInAt  DateTime?
+  clockOutAt DateTime?
 
-  breakMinutes          Int      @default(0)
+  breakMinutes Int @default(0)
 
-  regularHours          Float    @default(0)
-  overtimeHours         Float    @default(0)
-  doubletimeHours       Float    @default(0)
+  regularHours    Float @default(0)
+  overtimeHours   Float @default(0)
+  doubletimeHours Float @default(0)
 
-  approvedByWorkerAt    DateTime?
-  approvedByFacilityAt  DateTime?
+  approvedByWorkerAt   DateTime?
+  approvedByFacilityAt DateTime?
 
-  workerNotes           String?
-  facilityNotes         String?
+  workerNotes   String?
+  facilityNotes String?
 
-  status                String   @default("PENDING")
+  status String @default("PENDING")
 
-  exportedAt            DateTime?
+  exportedAt DateTime?
 
-  createdAt             DateTime @default(now())
-  updatedAt             DateTime @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
-  shift                 Shift               @relation(fields: [shiftId], references: [id], onDelete: Cascade)
-  professional          ProfessionalProfile @relation(fields: [professionalId], references: [id], onDelete: Cascade)
-  facility              Facility            @relation(fields: [facilityId], references: [id], onDelete: Cascade)
+  shift        Shift               @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  professional ProfessionalProfile @relation(fields: [professionalId], references: [id], onDelete: Cascade)
+  facility     Facility            @relation(fields: [facilityId], references: [id], onDelete: Cascade)
 
   @@unique([shiftId, professionalId])
   @@index([facilityId, status])
@@ -624,20 +788,42 @@ model ShiftTimecard {
 }
 
 model FacilityExternalWorker {
-  id                    String   @id @default(cuid())
+  id String @id @default(cuid())
 
-  facilityId            String
-  professionalId        String
+  facilityId     String
+  professionalId String
 
-  externalSystem        String
-  externalWorkerId      String
+  externalSystem   String
+  externalWorkerId String
 
-  createdAt             DateTime @default(now())
-  updatedAt             DateTime @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
-  facility              Facility            @relation(fields: [facilityId], references: [id], onDelete: Cascade)
-  professional          ProfessionalProfile @relation(fields: [professionalId], references: [id], onDelete: Cascade)
+  facility     Facility            @relation(fields: [facilityId], references: [id], onDelete: Cascade)
+  professional ProfessionalProfile @relation(fields: [professionalId], references: [id], onDelete: Cascade)
 
   @@unique([facilityId, professionalId, externalSystem])
   @@index([externalWorkerId])
+}
+
+model MicrosoftAdminIdentity {
+  id        String @id
+  version   String
+  tenantId  String
+  objectId  String
+  userId    String @unique
+  enabled   Boolean @default(true)
+  updatedBy String
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime @default(now()) @db.Timestamptz(6)
+  user      User @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  @@unique([tenantId, objectId])
+}
+model MicrosoftLoginChallenge {
+  id         String @id
+  nonceHash  String
+  returnTo   String
+  expiresAt  DateTime @db.Timestamptz(6)
+  consumedAt DateTime? @db.Timestamptz(6)
+  @@index([expiresAt], map: "MicrosoftLoginChallenge_expiry")
 }

@@ -4,7 +4,9 @@ import React, { useEffect, useMemo, useState } from "react";
 
 type RecordRow = {
   sourceFile: string;
+  employee: string;
   facility: string;
+  regularRate?: number;
   periodStart: string;
   periodEnd: string;
   regularHours: number;
@@ -42,6 +44,18 @@ type SyncStatus = {
   error: string | null;
 };
 
+type OneDrivePayrollFile = {
+  id: string;
+  name: string;
+  size: number;
+  lastModifiedDateTime: string | null;
+};
+
+type OneDriveFolder = {
+  id: string;
+  name: string;
+};
+
 // Large multipart payroll uploads go directly to Express. Sending them through
 // the Next.js development proxy can abort the request while it is still being
 // streamed, especially when selecting many OneDrive-backed workbooks.
@@ -69,12 +83,19 @@ export default function PaystubGeneratorPage() {
   const [employeeId, setEmployeeId] = useState("");
   const [candidateEmail, setCandidateEmail] = useState("");
   const [records, setRecords] = useState<RecordRow[]>([]);
+  const [sessionId, setSessionId] = useState("");
+  const [sessionExpiresAt, setSessionExpiresAt] = useState("");
   const [summary, setSummary] = useState<Summary | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [syncResult, setSyncResult] = useState("");
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
+  const [oneDriveFiles, setOneDriveFiles] = useState<OneDrivePayrollFile[]>([]);
+  const [oneDriveFolders, setOneDriveFolders] = useState<OneDriveFolder[]>([]);
+  const [oneDriveTrail, setOneDriveTrail] = useState<OneDriveFolder[]>([]);
+  const [selectedOneDriveIds, setSelectedOneDriveIds] = useState<string[]>([]);
+  const [showOneDrive, setShowOneDrive] = useState(false);
 
   async function refreshSyncStatus() {
     const response = await fetch(`${apiBase()}/api/admin/paystub-generator/sync-onedrive/status`, { credentials: "include", cache: "no-store" });
@@ -106,7 +127,7 @@ export default function PaystubGeneratorPage() {
 
   const formData = useMemo(() => {
     const form = new FormData();
-    files.forEach((file) => form.append("files", file));
+    if (sessionId) form.append("sessionId", sessionId);
     if (employee) form.append("employee", employee);
     form.append("year", year);
     form.append("addressLine1", addressLine1);
@@ -115,7 +136,7 @@ export default function PaystubGeneratorPage() {
     form.append("employeeId", employeeId);
     form.append("candidateEmail", candidateEmail);
     return form;
-  }, [files, employee, year, addressLine1, addressLine2, ssnLast4, employeeId, candidateEmail]);
+  }, [sessionId, employee, year, addressLine1, addressLine2, ssnLast4, employeeId, candidateEmail]);
 
   const candidateReady = Boolean(
     addressLine1.trim() && addressLine2.trim() && /^\d{4}$/.test(ssnLast4) && employeeId.trim(),
@@ -123,24 +144,127 @@ export default function PaystubGeneratorPage() {
   const emailReady = candidateReady && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidateEmail.trim());
 
   async function scan(selected: File[]) {
+    setShowOneDrive(false);
+    setSelectedOneDriveIds([]);
     setFiles(selected);
     setEmployees([]);
     setEmployee("");
     setSummary(null);
     setRecords([]);
+    setSessionId("");
+    setSessionExpiresAt("");
     setError("");
     if (!selected.length) return;
     setBusy("scan");
     try {
+      // OneDrive Files On-Demand may return placeholder File objects from the
+      // macOS picker. If those placeholders are streamed directly into fetch,
+      // the browser can abort the multipart request while OneDrive is still
+      // hydrating them. Read each file completely first and upload stable,
+      // in-memory copies instead.
+      const hydratedFiles = await Promise.all(selected.map(async (file) => {
+        try {
+          const contents = await file.arrayBuffer();
+          return new File([contents], file.name, {
+            type: file.type || "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            lastModified: file.lastModified,
+          });
+        } catch {
+          throw new Error(`OneDrive could not download ${file.name}. Open the file in OneDrive/Finder, wait for it to finish downloading, and select it again.`);
+        }
+      }));
       const form = new FormData();
-      selected.forEach((file) => form.append("files", file));
+      hydratedFiles.forEach((file) => form.append("files", file));
       const response = await fetch(`${apiBase()}/api/admin/paystub-generator/scan`, { method: "POST", body: form, credentials: "include" });
       if (!response.ok) throw new Error(await errorMessage(response));
       const data = await response.json();
       setEmployees(data.employees || []);
+      setSessionId(data.sessionId || "");
+      setSessionExpiresAt(data.expiresAt || "");
       setWarnings(data.warnings || []);
     } catch (err: any) {
-      setError(err?.message || "Failed to scan payroll files");
+      const message = err?.message || "Failed to scan payroll files";
+      setError(message === "Failed to fetch"
+        ? "The workbook upload was interrupted. If these are OneDrive files, wait for them to finish downloading and select them again."
+        : message);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function loadOneDriveFolder(folderId?: string, trail?: OneDriveFolder[]) {
+    setError("");
+    setBusy("onedrive-list");
+    try {
+      const query = folderId ? `?folderId=${encodeURIComponent(folderId)}` : "";
+      const response = await fetch(`${apiBase()}/api/admin/paystub-generator/onedrive/files${query}`, { credentials: "include", cache: "no-store" });
+      if (!response.ok) throw new Error(await errorMessage(response));
+      const data = await response.json();
+      setOneDriveFiles(data.files || []);
+      setOneDriveFolders(data.folders || []);
+      setOneDriveTrail(trail || (data.current ? [data.current] : []));
+    } catch (err: any) {
+      setError(err?.message || "Failed to open OneDrive payroll files");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function openOneDrive() {
+    setShowOneDrive(true);
+    if (oneDriveTrail.length) return;
+    await loadOneDriveFolder();
+  }
+
+  async function openOneDriveFolder(folder: OneDriveFolder) {
+    await loadOneDriveFolder(folder.id, [...oneDriveTrail, folder]);
+  }
+
+  async function goBackOneDriveFolder() {
+    if (oneDriveTrail.length <= 1) return;
+    const trail = oneDriveTrail.slice(0, -1);
+    await loadOneDriveFolder(trail[trail.length - 1].id, trail);
+  }
+
+  function toggleCurrentOneDriveFiles() {
+    const currentIds = new Set(oneDriveFiles.map((file) => file.id));
+    const allSelected = oneDriveFiles.length > 0 && oneDriveFiles.every((file) => selectedOneDriveIds.includes(file.id));
+    setSelectedOneDriveIds((selected) => allSelected
+      ? selected.filter((id) => !currentIds.has(id))
+      : [...new Set([...selected, ...currentIds])]);
+  }
+
+  function toggleOneDriveFile(id: string) {
+    setSelectedOneDriveIds((current) => current.includes(id) ? current.filter((value) => value !== id) : [...current, id]);
+  }
+
+  async function scanOneDrive() {
+    if (!selectedOneDriveIds.length) return;
+    setFiles([]);
+    setEmployees([]);
+    setEmployee("");
+    setSummary(null);
+    setRecords([]);
+    setSessionId("");
+    setSessionExpiresAt("");
+    setError("");
+    setBusy("onedrive-scan");
+    try {
+      const response = await fetch(`${apiBase()}/api/admin/paystub-generator/onedrive/scan`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fileIds: selectedOneDriveIds }),
+      });
+      if (!response.ok) throw new Error(await errorMessage(response));
+      const data = await response.json();
+      setEmployees(data.employees || []);
+      setSessionId(data.sessionId || "");
+      setSessionExpiresAt(data.expiresAt || "");
+      setWarnings(data.warnings || []);
+      setShowOneDrive(false);
+    } catch (err: any) {
+      setError(err?.message || "Failed to process OneDrive payroll files");
     } finally {
       setBusy("");
     }
@@ -237,11 +361,66 @@ export default function PaystubGeneratorPage() {
         <p className="mt-2 text-sm text-slate-600">Upload weekly payroll workbooks. Files are processed in memory and are not saved by the server.</p>
 
         <div className="mt-6 grid gap-5 md:grid-cols-3">
-          <label className="md:col-span-3 block text-sm font-semibold text-slate-700">
-            Payroll files (.xlsx)
-            <input type="file" accept=".xlsx" multiple onChange={(event) => scan(Array.from(event.target.files || []))} className="mt-2 block w-full rounded-xl border border-slate-300 bg-slate-50 px-4 py-3 text-sm" />
-            <span className="mt-2 block font-normal text-slate-500">{files.length ? `${files.length} file${files.length === 1 ? "" : "s"} selected` : "No files selected"}</span>
-          </label>
+          <div className="md:col-span-3 block text-sm font-semibold text-slate-700">
+            Payroll files (.xlsx) — choose again whenever a workbook changes
+            <div className="mt-2 flex flex-wrap gap-3">
+              <label className="cursor-pointer rounded-xl bg-slate-900 px-5 py-3 text-sm font-semibold text-white">
+                Browse this computer
+                <input type="file" accept=".xlsx" multiple onClick={(event) => { event.currentTarget.value = ""; }} onChange={(event) => scan(Array.from(event.target.files || []))} className="sr-only" />
+              </label>
+              <button type="button" onClick={() => void openOneDrive()} disabled={Boolean(busy)} className="rounded-xl bg-cyan-600 px-5 py-3 text-sm font-semibold text-white disabled:bg-slate-300">
+                {busy === "onedrive-list" ? "Opening OneDrive…" : "Choose from OneDrive"}
+              </button>
+            </div>
+            {showOneDrive ? (
+              <div className="mt-4 rounded-xl border border-cyan-200 bg-cyan-50 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="font-bold text-slate-900">OneDrive payroll files</div>
+                    <div className="mt-1 font-normal text-slate-600">Browse a year folder and select weekly workbooks. Selections are kept while you move between folders.</div>
+                  </div>
+                  <button type="button" onClick={toggleCurrentOneDriveFiles} disabled={!oneDriveFiles.length} className="text-sm font-semibold text-cyan-800 underline disabled:text-slate-400">
+                    {oneDriveFiles.length && oneDriveFiles.every((file) => selectedOneDriveIds.includes(file.id)) ? "Clear files in this folder" : "Select all files in this folder"}
+                  </button>
+                </div>
+                <div className="mt-4 flex flex-wrap items-center gap-2 text-sm">
+                  <button type="button" onClick={() => void goBackOneDriveFolder()} disabled={oneDriveTrail.length <= 1 || Boolean(busy)} className="rounded-lg border border-slate-300 bg-white px-3 py-2 font-semibold text-slate-700 disabled:text-slate-400">
+                    Back
+                  </button>
+                  <span className="font-normal text-slate-600">{oneDriveTrail.map((folder) => folder.name).join(" / ") || "Payroll Files"}</span>
+                </div>
+                <div className="mt-4 max-h-80 space-y-2 overflow-y-auto rounded-lg bg-white p-2">
+                  {oneDriveFolders.map((folder) => (
+                    <button key={folder.id} type="button" onClick={() => void openOneDriveFolder(folder)} disabled={Boolean(busy)} className="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left hover:bg-cyan-50 disabled:opacity-50">
+                      <span aria-hidden="true">📁</span>
+                      <span className="min-w-0 flex-1 truncate font-semibold text-cyan-800">{folder.name}</span>
+                      <span className="text-xs font-normal text-slate-500">Open</span>
+                    </button>
+                  ))}
+                  {oneDriveFiles.map((file) => (
+                    <label key={file.id} className="flex cursor-pointer items-center gap-3 rounded-lg px-3 py-2 hover:bg-slate-50">
+                      <input type="checkbox" checked={selectedOneDriveIds.includes(file.id)} onChange={() => toggleOneDriveFile(file.id)} className="h-4 w-4 accent-cyan-600" />
+                      <span className="min-w-0 flex-1 truncate font-medium text-slate-800">{file.name}</span>
+                      <span className="text-xs font-normal text-slate-500">{file.size ? `${(file.size / 1024 / 1024).toFixed(1)} MB` : ""}</span>
+                    </label>
+                  ))}
+                  {!oneDriveFolders.length && !oneDriveFiles.length && busy !== "onedrive-list" ? <p className="p-3 font-normal text-slate-600">This folder does not contain year folders or .xlsx payroll files.</p> : null}
+                </div>
+                <div className="mt-4 flex flex-wrap items-center gap-3">
+                  <button type="button" onClick={() => void scanOneDrive()} disabled={!selectedOneDriveIds.length || Boolean(busy)} className="rounded-xl bg-cyan-700 px-5 py-3 text-sm font-semibold text-white disabled:bg-slate-300">
+                    {busy === "onedrive-scan" ? "Downloading and scanning…" : `Use ${selectedOneDriveIds.length} selected file${selectedOneDriveIds.length === 1 ? "" : "s"}`}
+                  </button>
+                  <span className="font-normal text-slate-600">{selectedOneDriveIds.length} file{selectedOneDriveIds.length === 1 ? "" : "s"} selected across folders</span>
+                  <button type="button" onClick={() => setShowOneDrive(false)} disabled={Boolean(busy)} className="rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-700">Cancel</button>
+                </div>
+              </div>
+            ) : null}
+            <span className="mt-2 block font-normal text-slate-500">
+              {sessionId
+                ? `${files.length || selectedOneDriveIds.length} file${(files.length || selectedOneDriveIds.length) === 1 ? "" : "s"} ready for summaries and downloads${sessionExpiresAt ? ` · session refreshes on use and currently expires at ${new Date(sessionExpiresAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : ""}`
+                : "No files selected"}
+            </span>
+          </div>
           <label className="block text-sm font-semibold text-slate-700">
             Employee
             <select value={employee} onChange={(event) => setEmployee(event.target.value)} disabled={!employees.length} className="mt-2 block w-full rounded-xl border border-slate-300 bg-white px-4 py-3 disabled:bg-slate-100">
@@ -277,7 +456,7 @@ export default function PaystubGeneratorPage() {
             <input type="number" min="2000" max="2100" value={year} onChange={(event) => setYear(event.target.value)} className="mt-2 block w-full rounded-xl border border-slate-300 px-4 py-3" />
           </label>
           <div className="flex items-end">
-            <button type="button" onClick={preview} disabled={!employee || !files.length || Boolean(busy)} className="w-full rounded-xl bg-cyan-600 px-5 py-3 font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300">
+            <button type="button" onClick={preview} disabled={!employee || !sessionId || Boolean(busy)} className="w-full rounded-xl bg-cyan-600 px-5 py-3 font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300">
               {busy === "scan" ? "Scanning…" : busy === "preview" ? "Generating…" : "Generate Summary"}
             </button>
           </div>
@@ -306,8 +485,8 @@ export default function PaystubGeneratorPage() {
               </div>
             </div>
             <div className="mt-5 overflow-x-auto">
-              <table className="min-w-full text-left text-sm"><thead className="bg-slate-100 text-slate-700"><tr>{["Period", "Facility", "Reg", "OT", "DT", "Holiday", "Calculated", "K", "N", "Paid"].map((heading) => <th key={heading} className="whitespace-nowrap px-3 py-2 font-semibold">{heading}</th>)}</tr></thead>
-                <tbody>{records.map((record) => <tr key={`${record.sourceFile}-${record.periodEnd}`} className="border-t border-slate-100"><td className="whitespace-nowrap px-3 py-3">{record.periodStart.slice(0, 10)} – {record.periodEnd.slice(0, 10)}</td><td className="px-3 py-3">{record.facility || "—"}</td><td className="px-3 py-3">{record.regularHours.toFixed(2)}</td><td className="px-3 py-3">{record.overtimeHours.toFixed(2)}</td><td className="px-3 py-3">{record.doubleTimeHours.toFixed(2)}</td><td className="px-3 py-3">{record.holidayHours.toFixed(2)}</td><td className="px-3 py-3">{money(record.calculatedEarnings)}</td><td className="px-3 py-3">{money(record.previousPayment)}</td><td className="px-3 py-3">{money(record.actualPayment)}</td><td className="px-3 py-3 font-semibold">{money(record.totalPaid)}</td></tr>)}</tbody>
+              <table className="min-w-full text-left text-sm"><thead className="bg-slate-100 text-slate-700"><tr>{["Period", "Facility", "Rate", "Reg", "OT", "DT", "Holiday", "Calculated", "K", "N", "Paid"].map((heading) => <th key={heading} className="whitespace-nowrap px-3 py-2 font-semibold">{heading}</th>)}</tr></thead>
+                <tbody>{records.map((record) => <tr key={`${record.sourceFile}-${record.periodEnd}`} className="border-t border-slate-100"><td className="whitespace-nowrap px-3 py-3">{record.periodStart.slice(0, 10)} – {record.periodEnd.slice(0, 10)}</td><td className="px-3 py-3">{record.facility || "—"}</td><td className="px-3 py-3">{record.regularRate == null ? "—" : money(record.regularRate)}</td><td className="px-3 py-3">{record.regularHours.toFixed(2)}</td><td className="px-3 py-3">{record.overtimeHours.toFixed(2)}</td><td className="px-3 py-3">{record.doubleTimeHours.toFixed(2)}</td><td className="px-3 py-3">{record.holidayHours.toFixed(2)}</td><td className="px-3 py-3">{money(record.calculatedEarnings)}</td><td className="px-3 py-3">{money(record.previousPayment)}</td><td className="px-3 py-3">{money(record.actualPayment)}</td><td className="px-3 py-3 font-semibold">{money(record.totalPaid)}</td></tr>)}</tbody>
               </table>
             </div>
             <p className="mt-5 text-xs text-slate-500">The PDF contains one completed paystub page per pay period. Excel remains available for audit and reconciliation.</p>

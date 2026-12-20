@@ -1,3 +1,6 @@
+import {siteMicrosoftRouter} from "./services/microsoftAdminRoutes";
+import {requireAuth as microsoftGuardAuth,requireRole as microsoftGuardRole} from "./middleware/authMiddleware";
+import {prisma as microsoftPrisma} from "./prisma";
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
@@ -93,6 +96,7 @@ app.get("/api/health", (req, res) => {
  * API routes
  * Mount under /api so /health is never protected by mistake.
  */
+app.use("/api/auth/microsoft",siteMicrosoftRouter(microsoftPrisma,"payroll",(req,res,next)=>{void microsoftGuardAuth(req as any,res,()=>microsoftGuardRole("SUPER_ADMIN")(req as any,res,next));},req=>String((req as any).user.id)));
 app.use("/api/auth", authRoutes);
 app.use("/api/integrations", staffingIntegrationRoutes);
 app.use("/api", meRoutes);

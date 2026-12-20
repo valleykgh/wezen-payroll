@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { apiFetch } from '@/lib/api-client';
+import { notificationRoute } from '@/lib/notification-route';
 
 type WorkerNotification = {
   id: string;
@@ -44,7 +45,7 @@ export function WorkerNotificationsClient() {
       setNotifications((items) =>
         items.map((item) => (item.id === id ? { ...item, isRead: true } : item))
       );
-      window.dispatchEvent(new CustomEvent('wezen-notifications-changed', { detail: { unreadCount: 0 } }));
+      window.dispatchEvent(new CustomEvent('wezen-notifications-changed'));
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Failed to mark notification read');
     }
@@ -57,7 +58,7 @@ export function WorkerNotificationsClient() {
       });
 
       setNotifications((items) => items.map((item) => ({ ...item, isRead: true })));
-      window.dispatchEvent(new CustomEvent('wezen-notifications-changed', { detail: { unreadCount: 0 } }));
+      window.dispatchEvent(new CustomEvent('wezen-notifications-changed'));
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Failed to mark all read');
     }
@@ -144,6 +145,8 @@ export function WorkerNotificationsClient() {
               </button>
             ) : null}
           </div>
+          {/\bICA\b|agreement/i.test(`${item.title} ${item.message}`) && <a href={notificationRoute('worker', {}, `${item.title} ${item.message}`)} className="mt-4 block rounded-2xl bg-cyan-700 px-4 py-3 text-center font-bold text-white">View agreement</a>}
+          {/AI availability|AI Shift Requests|confirm.*availability/i.test(`${item.title} ${item.message}`) && <a href="/app/worker/ai-shift-requests/index.html" className="mt-4 block rounded-2xl bg-cyan-700 px-4 py-3 text-center font-bold text-white">Respond to request</a>}
         </div>
       ))}
     </div>

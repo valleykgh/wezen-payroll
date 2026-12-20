@@ -14,6 +14,7 @@ const workerNav = [
   { href: '/worker/profile', label: 'Profile' },
   { href: '/worker/documents', label: 'Documents' },
   { href: '/worker/agreements', label: 'Agreements' },
+  { href: '/worker/ach', label: 'Direct Deposit' },
   { href: '/worker/shifts', label: 'Find Shifts' },
   { href: '/worker/availability', label: 'Availability' },
   { href: '/worker/requests', label: 'My Requests' },

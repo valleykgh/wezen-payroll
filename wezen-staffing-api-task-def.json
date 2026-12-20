@@ -2,7 +2,7 @@
   "family": "wezen-staffing-api-task",
   "networkMode": "awsvpc",
   "executionRoleArn": "arn:aws:iam::211125653940:role/ecsTaskExecutionRole",
-  "taskRoleArn": "arn:aws:iam::211125653940:role/ecsTaskExecutionRole",
+  "taskRoleArn": "arn:aws:iam::211125653940:role/wezen-staffing-api-runtime",
   "requiresCompatibilities": [
     "FARGATE"
   ],
@@ -57,13 +57,33 @@
           "name": "APNS_BUNDLE_ID",
           "value": "com.wezenstaffing.app"
         },
-    {
-      "name": "APNS_ENV",
-      "value": "sandbox"
-    },
-    {
-      "name": "PAYROLL_API_URL",
-      "value": "https://api.payroll.wezenstaffing.com"
+        {
+          "name": "APNS_ENV",
+          "value": "production"
+        },
+        {
+          "name": "PAYROLL_API_URL",
+          "value": "https://api.payroll.wezenstaffing.com"
+        },
+        {
+          "name": "MS_AUTH_MODE",
+          "value": "aws-federation"
+        },
+        {
+          "name": "ENTRA_WEB_TENANT_ID",
+          "value": "5ca9a304-825c-487b-92e1-0358ad1eb1e0"
+        },
+        {
+          "name": "ENTRA_WEB_CLIENT_ID",
+          "value": "03ab1933-e420-432e-b06b-f6c437c0a98f"
+        },
+        {
+          "name": "ENTRA_WEB_SSO_ENABLED",
+          "value": "true"
+        },
+        {
+          "name": "AWS_REGION",
+          "value": "us-west-1"
         }
       ],
       "secrets": [
@@ -84,10 +104,6 @@
           "valueFrom": "arn:aws:ssm:us-west-1:211125653940:parameter/wezen/staffing/MS_CLIENT_ID"
         },
         {
-          "name": "MS_CLIENT_SECRET",
-          "valueFrom": "arn:aws:ssm:us-west-1:211125653940:parameter/wezen/staffing/MS_CLIENT_SECRET"
-        },
-        {
           "name": "MS_ONEDRIVE_USER",
           "valueFrom": "arn:aws:ssm:us-west-1:211125653940:parameter/wezen/staffing/MS_ONEDRIVE_USER"
         },
@@ -95,18 +111,18 @@
           "name": "REMINDER_JOB_TOKEN",
           "valueFrom": "arn:aws:ssm:us-west-1:211125653940:parameter/wezen/staffing/REMINDER_JOB_TOKEN"
         },
-    {
-      "name": "APNS_PRIVATE_KEY",
-      "valueFrom": "arn:aws:secretsmanager:us-west-1:211125653940:secret:wezen/staffing-api/apns-private-key-KL9mRj"
-    },
-    {
-      "name": "PAYROLL_INTEGRATION_SECRET",
-      "valueFrom": "arn:aws:ssm:us-west-1:211125653940:parameter/wezen/shared/PAYROLL_INTEGRATION_SECRET"
-    },
-    {
-      "name": "TURNSTILE_SECRET_KEY",
-      "valueFrom": "arn:aws:secretsmanager:us-west-1:211125653940:secret:wezen/staffing/turnstile-secret-key-c4gNiC"
-    }
+        {
+          "name": "APNS_PRIVATE_KEY",
+          "valueFrom": "arn:aws:secretsmanager:us-west-1:211125653940:secret:wezen/staffing-api/apns-private-key-KL9mRj"
+        },
+        {
+          "name": "PAYROLL_INTEGRATION_SECRET",
+          "valueFrom": "arn:aws:ssm:us-west-1:211125653940:parameter/wezen/shared/PAYROLL_INTEGRATION_SECRET"
+        },
+        {
+          "name": "TURNSTILE_SECRET_KEY",
+          "valueFrom": "arn:aws:secretsmanager:us-west-1:211125653940:secret:wezen/staffing/turnstile-secret-key-c4gNiC"
+        }
       ],
       "logConfiguration": {
         "logDriver": "awslogs",

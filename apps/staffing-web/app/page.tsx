@@ -24,29 +24,6 @@ export default function HomePage() {
               and healthcare professionals.
             </p>
 
-            <div className="mt-10 flex flex-wrap gap-4">
-              <Link
-                href="/login"
-                className="inline-flex items-center justify-center rounded-full bg-cyan-600 px-6 py-3 text-sm font-semibold text-white shadow-sm transition hover:-translate-y-0.5 hover:bg-cyan-700"
-              >
-                Go to Login
-              </Link>
-
-              <Link
-                href="/facilities"
-                className="inline-flex items-center justify-center rounded-full border border-slate-300 bg-white px-6 py-3 text-sm font-semibold text-slate-900 transition hover:bg-slate-50"
-              >
-                For Facilities
-              </Link>
-
-              <Link
-                href="/professionals"
-                className="inline-flex items-center justify-center rounded-full border border-slate-300 bg-white px-6 py-3 text-sm font-semibold text-slate-900 transition hover:bg-slate-50"
-              >
-                For Professionals
-              </Link>
-            </div>
-
             <div className="mt-10 flex flex-wrap gap-6 text-sm text-slate-500">
               <div className="rounded-full bg-white px-4 py-2 shadow-sm ring-1 ring-slate-200">
                 Fast applicant review

@@ -9,11 +9,11 @@ export function AppLogo() {
         alt="Wezen Staffing"
         width={260}
         height={72}
-        className="h-16 w-auto object-contain"
+        className="h-12 w-40 object-contain sm:h-16 sm:w-auto"
         priority
       />
 
-      <div className="leading-tight">
+      <div className="hidden leading-tight sm:block">
         <div className="text-base font-semibold text-slate-950">
           Wezen Staffing
         </div>

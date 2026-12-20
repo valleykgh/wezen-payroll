@@ -57,7 +57,7 @@ export function WorkerShiftsClient() {
   const [requestingId, setRequestingId] = useState('');
   const [message, setMessage] = useState('');
   const [requestedShiftIds, setRequestedShiftIds] = useState<string[]>([]);
-  const [selectedShiftId, setSelectedShiftId] = useState<string | null>(null);
+  const [selectedShiftId, setSelectedShiftId] = useState<string | null>(typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('shiftId') : null);
   const [shiftDetail, setShiftDetail] = useState<ShiftDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState('');
@@ -180,6 +180,8 @@ export function WorkerShiftsClient() {
   useEffect(() => {
     loadShifts();
     loadInvitations();
+    const linkedShift = new URLSearchParams(window.location.search).get('shiftId');
+    if (linkedShift) loadShiftDetail(linkedShift);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

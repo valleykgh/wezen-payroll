@@ -1,3 +1,5 @@
+import { getMicrosoftGraphAccessToken } from './microsoftGraphAuth.js';
+export { getMicrosoftGraphAccessToken } from './microsoftGraphAuth.js';
 import axios from 'axios';
 import fs from 'fs';
 import path from 'path';
@@ -10,33 +12,6 @@ function getRequiredEnv(name: string): string {
     throw new Error(`Missing required environment variable: ${name}`);
   }
   return value;
-}
-
-export async function getMicrosoftGraphAccessToken(): Promise<string> {
-  const tenantId = getRequiredEnv('MS_TENANT_ID');
-  const clientId = getRequiredEnv('MS_CLIENT_ID');
-  const clientSecret = getRequiredEnv('MS_CLIENT_SECRET');
-
-  const tokenUrl = `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
-
-  const params = new URLSearchParams();
-  params.set('client_id', clientId);
-  params.set('client_secret', clientSecret);
-  params.set('scope', 'https://graph.microsoft.com/.default');
-  params.set('grant_type', 'client_credentials');
-
-  const response = await axios.post(tokenUrl, params.toString(), {
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-  });
-
-  const accessToken = response.data?.access_token;
-  if (!accessToken) {
-    throw new Error('Microsoft Graph token response did not include access_token');
-  }
-
-  return accessToken;
 }
 
 export async function getOneDriveInfo() {
@@ -79,8 +54,8 @@ function sanitizeFileName(value: string) {
   return value.replace(/[\/\\:*?"<>|#%]+/g, '_').trim();
 }
 
-async function getDriveRootPathPrefix() {
-  const userPrincipalName = getRequiredEnv('MS_ONEDRIVE_USER');
+async function getDriveRootPathPrefix(userOverride?: string) {
+  const userPrincipalName = userOverride || getRequiredEnv('MS_ONEDRIVE_USER');
   return `/users/${encodeURIComponent(userPrincipalName)}/drive/root`;
 }
 
@@ -214,6 +189,55 @@ export async function downloadOneDriveFileBuffer(itemId: string) {
   return Buffer.from(response.data);
 }
 
+function toGraphShareId(sharingUrl: string) {
+  return `u!${Buffer.from(sharingUrl, 'utf8')
+    .toString('base64')
+    .replace(/=/g, '')
+    .replace(/\//g, '_')
+    .replace(/\+/g, '-')}`;
+}
+
+export async function downloadSharedOneDriveFileBuffer(sharingUrl: string) {
+  const accessToken = await getMicrosoftGraphAccessToken();
+  const shareId = toGraphShareId(sharingUrl);
+  const response = await axios.get(
+    `${GRAPH_BASE_URL}/shares/${encodeURIComponent(shareId)}/driveItem/content`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      responseType: 'arraybuffer',
+      maxBodyLength: Infinity,
+      maxContentLength: Infinity,
+      timeout: 30000,
+    }
+  );
+
+  return Buffer.from(response.data);
+}
+
+export async function downloadOneDriveFileByPath(filePath: string, userPrincipalName?: string) {
+  const accessToken = await getMicrosoftGraphAccessToken();
+  const rootPrefix = await getDriveRootPathPrefix(userPrincipalName);
+  const normalized = filePath
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter(Boolean)
+    .map((part) => encodeURIComponent(part))
+    .join('/');
+
+  const response = await axios.get(
+    `${GRAPH_BASE_URL}${rootPrefix}:/${normalized}:/content`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      responseType: 'arraybuffer',
+      maxBodyLength: Infinity,
+      maxContentLength: Infinity,
+      timeout: 30000,
+    }
+  );
+
+  return Buffer.from(response.data);
+}
+
 export async function deleteOneDriveFolderByPath(folderPath: string) {
   const accessToken = await getMicrosoftGraphAccessToken();
   const rootPrefix = await getDriveRootPathPrefix();
@@ -336,6 +360,28 @@ export async function uploadBufferToCandidateAgreementFolder(params: {
   const folderPath = await ensureFolderByPath(
     `Candidate Documents - New/${sanitizeFolderSegment(displayName)}/Agreements`
   );
+  const safeFileName = sanitizeFileName(params.fileName);
+  const uploadUrl = `${GRAPH_BASE_URL}${rootPrefix}:/${encodeURIComponent(folderPath)}/${encodeURIComponent(safeFileName)}:/content`.replace(/%2F/g, '/');
+  const response = await axios.put(uploadUrl, params.buffer, {
+    headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': params.mimeType || 'application/pdf' },
+    maxBodyLength: Infinity,
+    maxContentLength: Infinity,
+  });
+  return { itemId: response.data.id as string, webUrl: response.data.webUrl as string, folderPath, name: response.data.name as string };
+}
+
+export async function uploadBufferToCandidateAchFolder(params: {
+  firstName?: string | null;
+  lastName?: string | null;
+  professionalId: string;
+  fileName: string;
+  buffer: Buffer;
+  mimeType?: string;
+}) {
+  const accessToken = await getMicrosoftGraphAccessToken();
+  const rootPrefix = await getDriveRootPathPrefix();
+  const displayName = `${params.firstName || ''} ${params.lastName || ''}`.trim() || params.professionalId;
+  const folderPath = await ensureFolderByPath(`Candidate Documents - New/${sanitizeFolderSegment(displayName)}/Payroll - ACH`);
   const safeFileName = sanitizeFileName(params.fileName);
   const uploadUrl = `${GRAPH_BASE_URL}${rootPrefix}:/${encodeURIComponent(folderPath)}/${encodeURIComponent(safeFileName)}:/content`.replace(/%2F/g, '/');
   const response = await axios.put(uploadUrl, params.buffer, {

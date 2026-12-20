@@ -4,6 +4,7 @@ import React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { apiBase } from "../lib/api";
+import BrandLogo from "../components/BrandLogo";
 
 const primaryNav = [
   { href: "/admin", label: "Dashboard" },
@@ -13,10 +14,12 @@ const primaryNav = [
   { href: "/admin/pay-period-summary", label: "Pay Summary" },
   { href: "/admin/payroll-runs", label: "Payroll Runs" },
   { href: "/admin/paystub-generator", label: "Paystub Generator" },
+  { href: "/admin/customer-workbooks", label: "Customer Invoice Excel" },
   { href: "/admin/payroll-adjustments", label: "Adjustments" },
 ];
 
 const secondaryNav = [
+  { href: "/admin/microsoft-access", label: "Microsoft Access" },
   { href: "/admin/users", label: "Admin Users" },
   { href: "/admin/employees", label: "Employees" },
   { href: "/admin/employees/new", label: "Create Employee" },
@@ -62,7 +65,9 @@ export default function AdminLayoutClient({ children }: { children: React.ReactN
       <header className="border-b border-slate-200 bg-white">
         <div className="mx-auto max-w-7xl px-6 py-5">
           <div className="flex flex-col gap-5 xl:flex-row xl:items-start xl:justify-between">
-            <div>
+            <div className="flex items-start gap-6">
+              <BrandLogo compact />
+              <div>
               <div className="text-sm font-semibold uppercase tracking-[0.22em] text-cyan-700">
                 Payroll Admin
               </div>
@@ -72,6 +77,7 @@ export default function AdminLayoutClient({ children }: { children: React.ReactN
               <p className="mt-2 max-w-3xl text-sm text-slate-600">
                 Manage time entry, payroll runs, employees, facilities, and payroll operations from one admin workspace.
               </p>
+              </div>
             </div>
 
             <div className="flex items-center gap-3">

@@ -1,5 +1,10 @@
+import { findFacilityAvailability, parseWorkerPool, validAvailabilityCriteria, validateAvailabilitySelection } from './services/facilityAvailability.js';
+import { permitsLoginPortal } from './services/loginPortal.js';
+import {siteMicrosoftRouter} from './services/microsoftAdminRoutes.js';
+import {checkMicrosoftSession} from './services/microsoftRuntime.js';
 import 'dotenv/config';
 import express from 'express';
+import type { Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
@@ -9,6 +14,7 @@ import {
   ClinicianRole,
   ShiftType,
   ShiftStatus,
+  RequestStatus,
   UserRole,
   NotificationType,
 } from '@prisma/client';
@@ -17,8 +23,13 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
+import { promises as fsPromises } from 'fs';
 import http2 from 'http2';
+import os from 'os';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { fileURLToPath } from 'url';
+import sharp from 'sharp';
 
 import {
   hashPassword,
@@ -33,12 +44,28 @@ import { sendEmail, sendEmailWithAttachment } from './services/email.js';
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import { SignJWT, importPKCS8 } from 'jose';
 import archiver from 'archiver';
-import { getOneDriveInfo, listOneDriveRootChildren, downloadOneDriveFileBuffer, deleteOneDriveDocumentItems } from './services/onedrive.js';
-import { uploadFileToCandidateFolder, uploadBufferToCandidatePackageFolder, uploadBufferToCandidateAgreementFolder } from './services/onedrive.js';
+import { getOneDriveInfo, listOneDriveRootChildren, downloadOneDriveFileBuffer, deleteOneDriveDocumentItems, deleteOneDriveFolderByPath, downloadSharedOneDriveFileBuffer, downloadOneDriveFileByPath } from './services/onedrive.js';
+import { uploadFileToCandidateFolder, uploadBufferToCandidatePackageFolder, uploadBufferToCandidateAgreementFolder, uploadBufferToCandidateAchFolder } from './services/onedrive.js';
 import { createSignedIca, createUnsignedIca, ICA_CONSENT_TEXT, ICA_TEMPLATE_VERSION, sha256 } from './services/icaAgreement.js';
+import { parseScheduleWorkbookOffThread } from './services/scheduleWorkbook.js';
+import { createAchAuthorizationPdf } from './services/achFormPdf.js';
+import {
+  createOtpAuthUri,
+  createQrDataUrl,
+  decryptTotpSecret,
+  encryptTotpSecret,
+  findRecoveryCodeHash,
+  generateRecoveryCodes,
+  generateTotpSecret,
+  hashRecoveryCode,
+  signMfaChallenge,
+  verifyMfaChallenge,
+  verifyTotp,
+} from './mfa.js';
 
 const app = express();
 const port = Number(process.env.PORT || 4001);
+const execFileAsync = promisify(execFile);
 
 const connectionString =
   process.env.DATABASE_URL ||
@@ -71,6 +98,16 @@ const storage = multer.diskStorage({
 });
 
 const upload = multer({ storage });
+const achUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    cb(null, ['application/pdf', 'image/jpeg', 'image/png'].includes(file.mimetype));
+  },
+});
+
+export const ACH_AUTHORIZATION_TEXT =
+  'I authorize Wezen Staffing to use the banking and Zelle contact information provided above to set up and submit payments owed to me through Wezen Staffing\'s bank ACH portal or Zelle process. I understand that Wezen Staffing does not initiate payments through this website, and that I may revoke or update this authorization by contacting Wezen Staffing.';
 
 const ADMIN_ALERT_EMAIL = process.env.ADMIN_ALERT_EMAIL || '';
 
@@ -741,9 +778,21 @@ function getAdminVisibleDocuments<T extends {
   expiresAt?: Date | string | null;
   createdAt: Date | string;
 }>(documents: T[]) {
-  return documents
-    .filter((document) => document.status !== 'EXPIRED' && !isDocumentExpired(document) && !(document.name || '').includes('-old'))
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  // Internal admins need the complete upload history so that a file which is
+  // still present in OneDrive never appears to have vanished from the portal.
+  return [...documents].sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  );
+}
+
+const acceptedDocumentCategories = new Set([
+  'ACH', 'LICENSE', 'CPR', 'PHYSICAL', 'TB_TEST', 'TB_REPORT', 'SSN', 'ID',
+  'VACCINATION', 'BACKGROUND_CHECK', 'OTHER',
+]);
+
+function normalizeDocumentCategory(value: unknown) {
+  const category = String(value || '').trim().toUpperCase();
+  return category === 'STATE_ID' ? 'ID' : category;
 }
 
 function getFacilityShareableDocuments<T extends {
@@ -753,8 +802,11 @@ function getFacilityShareableDocuments<T extends {
   expiresAt?: Date | string | null;
   createdAt: Date | string;
 }>(documents: T[]) {
-  return getCurrentDocumentsByCategory(documents.filter((document) => !isSensitiveIdentityDocument(document)))
-    .filter((document) => document.status !== 'EXPIRED' && !isDocumentExpired(document) && !(document.name || '').includes('-old'));
+  return documents
+    .filter((document) => String(document.category || '').toUpperCase() !== 'ACH')
+    .filter((document) => !isSensitiveIdentityDocument(document))
+    .filter((document) => document.status !== 'EXPIRED' && !isDocumentExpired(document) && !(document.name || '').includes('-old'))
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 }
 
 
@@ -1025,6 +1077,54 @@ async function createAdminAuditLog(params: {
   }
 }
 
+async function createAchAuditEvent(params: {
+  enrollmentId: string;
+  actorUserId?: string | null;
+  action: string;
+  metadataJson?: Record<string, unknown>;
+  req?: Request;
+}) {
+  await prisma.achAuditEvent.create({
+    data: {
+      enrollmentId: params.enrollmentId,
+      actorUserId: params.actorUserId || null,
+      action: params.action,
+      metadataJson: params.metadataJson as any,
+      ipAddress: params.req?.ip || null,
+      userAgent: String(params.req?.headers['user-agent'] || '').slice(0, 500) || null,
+    },
+  });
+}
+
+async function requireAchPayrollAdmin(req: AuthedRequest, res: Response) {
+  if (req.authUser?.role !== 'INTERNAL_ADMIN') {
+    res.status(403).json({ error: 'Payroll administrator access is required.' });
+    return false;
+  }
+
+  const configured = String(process.env.ACH_PAYROLL_ADMIN_EMAILS || 'valleyk@wezenstaffing.com')
+    .split(/[;,]/)
+    .map((email) => email.trim().toLowerCase())
+    .filter(Boolean);
+
+  if (!configured.length) {
+    res.status(503).json({ error: 'ACH payroll administrator allowlist is not configured.' });
+    return false;
+  }
+
+  const user = await prisma.user.findUnique({
+    where: { id: req.authUser.userId },
+    select: { email: true, isActive: true },
+  });
+
+  if (!user?.isActive || !configured.includes(user.email.toLowerCase())) {
+    res.status(403).json({ error: 'You are not authorized to access ACH enrollment records.' });
+    return false;
+  }
+
+  return true;
+}
+
 async function createAdminNotification(params: {
   userId: string;
   type: NotificationType;
@@ -1277,6 +1377,9 @@ async function canUserAccessDocument(userId: string, role: string, documentId: s
   }
 
   if (role === 'FACILITY_ADMIN') {
+    if (String(document.category).toUpperCase() === 'ACH') {
+      return { ok: false as const, error: 'ACH payroll documents are not available to facilities', document: null };
+    }
     if (isSensitiveIdentityDocument(document)) {
       return { ok: false as const, error: 'Sensitive identity documents are not available to facilities', document: null };
     }
@@ -1397,6 +1500,7 @@ app.set('trust proxy', 1);
 
 app.use(express.json({ limit: '2mb' }));
 app.use(cookieParser());
+app.use('/api/auth/microsoft',siteMicrosoftRouter(prisma,'staffing',requireRole('INTERNAL_ADMIN'),req=>String((req as AuthedRequest).authUser!.userId)));
 app.use('/uploads', express.static(uploadsDir));
 app.use(cookieParser());
 
@@ -1477,11 +1581,29 @@ async function verifyTurnstile(
     return result;
   }
 
-  if (result.action && result.action !== expectedAction) {
+  if (result.action !== expectedAction) {
     console.warn('TURNSTILE BLOCKED action mismatch', {
       expectedAction,
       receivedAction: result.action,
       hostname: result.hostname,
+    });
+
+    return {
+      ...result,
+      success: false,
+    };
+  }
+
+  const allowedHostnames =
+    process.env.NODE_ENV === 'production'
+      ? new Set(['wezenstaffing.com', 'www.wezenstaffing.com'])
+      : new Set(['wezenstaffing.com', 'www.wezenstaffing.com', 'localhost']);
+
+  if (!result.hostname || !allowedHostnames.has(result.hostname.toLowerCase())) {
+    console.warn('TURNSTILE BLOCKED hostname mismatch', {
+      expectedHostnames: [...allowedHostnames],
+      receivedHostname: result.hostname,
+      action: result.action,
     });
 
     return {
@@ -1613,6 +1735,8 @@ const registerProfessionalSchema = z.object({
   state: z.string().optional(),
   zipCode: z.string().optional(),
   turnstileToken: z.string().trim().min(1).max(4096),
+  website: z.string().max(0).optional().default(''),
+  formStartedAt: z.number().int().positive(),
 });
 
 const createFacilitySchema = z.object({
@@ -1713,7 +1837,7 @@ const updateWorkerPayRatesSchema = z.object({
 
 const professionalRegistrationRateLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
-  limit: 10,
+  limit: 5,
   standardHeaders: true,
   legacyHeaders: false,
   message: {
@@ -1728,6 +1852,27 @@ app.post(
   const parsed = registerProfessionalSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: parsed.error.flatten() });
+  }
+
+  if (parsed.data.website) {
+    console.warn('PROFESSIONAL SIGNUP BLOCKED honeypot', {
+      ip: req.ip,
+    });
+    return res.status(201).json({ data: { ok: true } });
+  }
+
+  const signupElapsedMs = Date.now() - parsed.data.formStartedAt;
+  if (
+    signupElapsedMs < 5000 ||
+    signupElapsedMs > 2 * 60 * 60 * 1000
+  ) {
+    console.warn('PROFESSIONAL SIGNUP BLOCKED timing', {
+      ip: req.ip,
+      elapsedMs: signupElapsedMs,
+    });
+    return res.status(400).json({
+      error: 'Please reload the signup page and try again.',
+    });
   }
 
   try {
@@ -1789,6 +1934,14 @@ app.post(
     const professional = await prisma.professionalProfile.findUnique({
       where: { userId: user.id },
       select: { id: true },
+    });
+
+    console.info('PROFESSIONAL SIGNUP CREATED', {
+      userId: user.id,
+      professionalId: professional?.id ?? null,
+      ip: req.ip,
+      turnstileHostname: turnstileResult.hostname,
+      turnstileAction: turnstileResult.action,
     });
 
     const token = signAuthToken({
@@ -2032,8 +2185,18 @@ const resetPasswordRateLimiter = rateLimit({
 });
 
 const loginSchema = z.object({
+  portal: z.enum(['admin', 'professional', 'facility']).optional(),
   email: z.email(),
   password: z.string().min(6),
+});
+
+const webLoginSchema = loginSchema.extend({
+  turnstileToken: z.string().trim().min(1).max(4096),
+});
+
+const mfaVerifySchema = z.object({
+  challengeToken: z.string().min(20),
+  code: z.string().trim().min(6).max(20),
 });
 
 const passwordResetRequestSchema = z.object({
@@ -2234,10 +2397,7 @@ app.post(
   }
 );
 
-app.post(
-  '/api/auth/login',
-  loginRateLimiter,
-  async (req, res) => {
+const loginHandler = async (req: express.Request, res: express.Response) => {
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: parsed.error.flatten() });
@@ -2256,10 +2416,56 @@ app.post(
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 
+    if (!user.isActive) {
+      return res.status(403).json({ error: 'This account is inactive.' });
+    }
+
     const valid = await verifyPassword(parsed.data.password, user.passwordHash);
 
     if (!valid) {
       return res.status(401).json({ error: 'Invalid credentials' });
+    }
+
+    if (!permitsLoginPortal(parsed.data.portal, user.role)) {
+      return res.status(403).json({ error: 'Permission denied. Use the login page for your account type.' });
+    }
+
+    if (user.role === 'INTERNAL_ADMIN') {
+      const setupRequired = !user.totpEnabledAt || !user.totpSecretEncrypted;
+      let encryptedSecret = user.totpSecretEncrypted;
+      let setup: {
+        qrDataUrl: string;
+        manualKey: string;
+      } | undefined;
+
+      if (setupRequired) {
+        const secret = generateTotpSecret();
+        encryptedSecret = encryptTotpSecret(secret);
+        await prisma.user.update({
+          where: { id: user.id },
+          data: {
+            totpSecretEncrypted: encryptedSecret,
+            totpEnabledAt: null,
+            totpRecoveryCodesHash: [],
+          },
+        });
+        const uri = createOtpAuthUri(user.email, secret);
+        setup = {
+          qrDataUrl: await createQrDataUrl(uri),
+          manualKey: secret,
+        };
+      }
+
+      return res.json({
+        mfaRequired: true,
+        setupRequired,
+        challengeToken: signMfaChallenge({
+          userId: user.id,
+          role: user.role,
+          setup: setupRequired,
+        }),
+        setup,
+      });
     }
 
     const token = signAuthToken({
@@ -2282,6 +2488,142 @@ app.post(
     console.error('POST /api/auth/login error:', error);
     res.status(500).json({ error: 'Failed to login' });
   }
+};
+
+app.post('/api/auth/login', loginRateLimiter, loginHandler);
+
+app.post(
+  '/api/auth/web-login',
+  loginRateLimiter,
+  async (req, res) => {
+    const parsed = webLoginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: 'Complete the Cloudflare security verification.',
+      });
+    }
+
+    try {
+      const turnstileResult = await verifyTurnstile(
+        parsed.data.turnstileToken,
+        req.ip,
+        'login'
+      );
+
+      if (!turnstileResult.success) {
+        console.warn('WEB LOGIN BLOCKED turnstile', {
+          ip: req.ip,
+          hostname: turnstileResult.hostname,
+          errors: turnstileResult['error-codes'],
+        });
+        return res.status(403).json({
+          error: 'Security verification failed. Please try again.',
+        });
+      }
+
+      return loginHandler(req, res);
+    } catch (error) {
+      console.error('POST /api/auth/web-login verification error:', error);
+      return res.status(500).json({
+        error: 'Security verification is temporarily unavailable.',
+      });
+    }
+  }
+);
+
+app.post(
+  '/api/auth/mfa/verify',
+  loginRateLimiter,
+  async (req, res) => {
+    const parsed = mfaVerifySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Enter a valid authenticator or recovery code.' });
+    }
+
+    try {
+      const challenge = verifyMfaChallenge(parsed.data.challengeToken);
+      if (!challenge || challenge.role !== 'INTERNAL_ADMIN') {
+        return res.status(401).json({ error: 'The verification session expired. Please sign in again.' });
+      }
+
+      const user = await prisma.user.findUnique({
+        where: { id: challenge.userId },
+        include: {
+          professional: true,
+          facilityAdmin: true,
+        },
+      });
+
+      if (
+        !user ||
+        !user.isActive ||
+        user.role !== 'INTERNAL_ADMIN' ||
+        !user.totpSecretEncrypted
+      ) {
+        return res.status(401).json({ error: 'The verification session is no longer valid.' });
+      }
+
+      if(challenge.microsoftIdentityId&&!await checkMicrosoftSession(challenge.microsoftIdentityId,challenge.microsoftIdentityVersion||'',user.id))return res.status(403).json({error:'Permission denied. Contact your administrator.'});
+      const secret = decryptTotpSecret(user.totpSecretEncrypted);
+      let recoveryCodes: string[] | undefined;
+
+      if (challenge.setup) {
+        if (!verifyTotp(secret, parsed.data.code)) {
+          return res.status(401).json({ error: 'That authenticator code is incorrect. Please try again.' });
+        }
+
+        recoveryCodes = generateRecoveryCodes();
+        await prisma.user.update({
+          where: { id: user.id },
+          data: {
+            totpEnabledAt: new Date(),
+            totpRecoveryCodesHash: recoveryCodes.map(hashRecoveryCode),
+          },
+        });
+      } else {
+        const validTotp = verifyTotp(secret, parsed.data.code);
+        const usedRecoveryHash = validTotp
+          ? null
+          : findRecoveryCodeHash(user.totpRecoveryCodesHash, parsed.data.code);
+
+        if (!validTotp && !usedRecoveryHash) {
+          return res.status(401).json({ error: 'That authenticator or recovery code is incorrect.' });
+        }
+
+        if (usedRecoveryHash) {
+          await prisma.user.update({
+            where: { id: user.id },
+            data: {
+              totpRecoveryCodesHash: user.totpRecoveryCodesHash.filter(
+                (hash) => hash !== usedRecoveryHash
+              ),
+            },
+          });
+        }
+      }
+
+      const token = signAuthToken({
+        userId: user.id,
+        role: user.role,
+        ...(challenge.microsoftIdentityId?{microsoftIdentityId:challenge.microsoftIdentityId,microsoftIdentityVersion:challenge.microsoftIdentityVersion}:{}),
+      });
+      setAuthCookie(res, token);
+
+      return res.json({
+        data: {
+          userId: user.id,
+          role: user.role,
+          professionalId: user.professional?.id ?? null,
+          facilityId: user.facilityAdmin?.facilityId ?? null,
+          token,
+        },
+        recoveryCodes,
+        next:challenge.returnTo,
+      });
+    } catch (error) {
+      console.error('POST /api/auth/mfa/verify error:', error);
+      return res.status(500).json({ error: 'Failed to verify authenticator code.' });
+    }
   }
 );
 
@@ -3490,7 +3832,34 @@ async function findAvailableWorkers(req: AuthedRequest, res: any, scope: 'facili
 }
 
 app.get('/api/facility/available-workers', requireRole('FACILITY_ADMIN', 'FACILITY_STAFF'), async (req: AuthedRequest, res) => {
-  return findAvailableWorkers(req, res, 'facility');
+  try {
+    const criteria = {
+      startDate: String(req.query.startDate || ''),
+      endDate: String(req.query.endDate || req.query.startDate || ''),
+      role: String(req.query.role || 'CNA'),
+      shiftTypes: cleanShiftTypes(req.query.shiftTypes || req.query.shiftType),
+      q: String(req.query.q || '').trim(),
+    };
+    const pool = parseWorkerPool(req.query.workerPool);
+    if (!pool || !validAvailabilityCriteria(criteria)) {
+      return res.status(400).json({ error: 'Choose valid dates (up to one year), a role, shift types, and worker pool.' });
+    }
+    // Never trust a caller-supplied facility ID.
+    const facilityId = await getFacilityIdForUser(req.authUser!.userId);
+    if (!facilityId) return res.status(404).json({ error: 'Facility account not found' });
+    const status = await ensureFacilityIsActive(facilityId);
+    if (!status.ok) {
+      clearAuthCookie(res);
+      return res.status(403).json({ error: status.error });
+    }
+    const result = await findFacilityAvailability(
+      (sql, ...params) => prisma.$queryRawUnsafe(sql, ...params), facilityId, criteria, pool
+    );
+    return res.json(result);
+  } catch (error) {
+    console.error('GET /api/facility/available-workers error:', error);
+    return res.status(500).json({ error: 'Failed to fetch available workers' });
+  }
 });
 
 app.get('/api/admin/available-workers', requireRole('INTERNAL_ADMIN'), async (req: AuthedRequest, res) => {
@@ -3525,7 +3894,12 @@ app.post('/api/facility/availability-invitations', requireRole('FACILITY_ADMIN',
       ? req.body.availabilityIds.map((id: unknown) => String(id)).filter(Boolean)
       : [];
     const message = String(req.body?.message || '').trim() || null;
-    const workersNeeded = Math.max(1, Number(req.body?.workersNeeded || 1));
+    const workersNeeded = Number(req.body?.workersNeeded ?? 1);
+    const pool = parseWorkerPool(req.body?.workerPool);
+    const criteria = { startDate, endDate, role, shiftTypes };
+    if (!pool || !validAvailabilityCriteria(criteria) || !Number.isInteger(workersNeeded) || workersNeeded < 1) {
+      return res.status(400).json({ error: 'Choose valid dates, a role, shift types, worker pool, and a whole number of workers.' });
+    }
 
     const dates = availabilityDateRange(startDate, endDate);
 
@@ -3567,48 +3941,16 @@ app.post('/api/facility/availability-invitations', requireRole('FACILITY_ADMIN',
       return res.status(404).json({ error: 'Facility not found' });
     }
 
-    let selectedAvailabilities: Array<{
-      id: string;
-      professionalId: string;
-      date: Date;
-      shiftType: string;
-    }> = [];
-
-    if (availabilityIds.length) {
-      selectedAvailabilities = await prisma.$queryRawUnsafe<Array<{
-        id: string;
-        professionalId: string;
-        date: Date;
-        shiftType: string;
-      }>>(
-        `
-        SELECT
-          wa.id,
-          wa."professionalId",
-          wa.date,
-          wa."shiftType"
-        FROM "WorkerAvailability" wa
-        JOIN "ProfessionalProfile" p ON p.id = wa."professionalId"
-        JOIN "User" u ON u.id = p."userId"
-        WHERE wa.id = ANY($1::text[])
-          AND wa.date >= $2::date
-          AND wa.date <= $3::date
-          AND wa."shiftType" = ANY($4::text[])
-          AND p."approvedByWezen" = true
-          AND p.role::text = $5
-          AND u."isActive" = true
-          AND u."isSystemUser" = false
-        `,
-        availabilityIds,
-        dates[0],
-        dates[dates.length - 1],
-        shiftTypes,
-        role
-      );
-
-      if (!selectedAvailabilities.length) {
-        return res.status(400).json({ error: 'No valid selected availability slots found' });
-      }
+    const eligible = await findFacilityAvailability(
+      (sql, ...params) => prisma.$queryRawUnsafe(sql, ...params), facilityId, criteria, pool
+    );
+    const selectionError = validateAvailabilitySelection(eligible, pool, professionalIds, availabilityIds);
+    if (selectionError) return res.status(409).json({ error: selectionError });
+    const selectedAvailabilities = eligible.data.flatMap((worker) => worker.availabilities
+      .filter((slot) => availabilityIds.length ? availabilityIds.includes(slot.id) : professionalIds.includes(worker.id))
+      .map((slot) => ({ id: slot.id, professionalId: worker.id, date: new Date(`${slot.date}T12:00:00.000Z`), shiftType: slot.shiftType })));
+    if (!selectedAvailabilities.length) {
+      return res.status(409).json({ error: 'No eligible availability remains. Search again.' });
     }
 
     const effectiveProfessionalIds = availabilityIds.length
@@ -3654,19 +3996,11 @@ app.post('/api/facility/availability-invitations', requireRole('FACILITY_ADMIN',
 
     const created: Array<{ shiftId: string; date: string; shiftType: string; invitationCount: number }> = [];
 
-    const slots = availabilityIds.length
-      ? selectedAvailabilities.map((item) => ({
-          date: item.date.toISOString().slice(0, 10),
-          shiftType: item.shiftType as 'AM' | 'PM' | 'NOC',
-          professionalIds: [item.professionalId],
-        }))
-      : dates.flatMap((date) =>
-          shiftTypes.map((shiftType) => ({
-            date,
-            shiftType,
-            professionalIds: effectiveProfessionalIds,
-          }))
-        );
+    const slots = selectedAvailabilities.map((item) => ({
+      date: item.date.toISOString().slice(0, 10),
+      shiftType: item.shiftType as 'AM' | 'PM' | 'NOC',
+      professionalIds: [item.professionalId],
+    }));
 
     for (const slot of slots) {
       const date = slot.date;
@@ -5372,6 +5706,155 @@ app.put('/api/worker/profile', async (req, res) => {
   }
 });
 
+app.get('/api/worker/ach-enrollment', requireRole('PROFESSIONAL'), async (req: AuthedRequest, res) => {
+  try {
+    const professionalId = await getProfessionalProfileIdForUser(req.authUser!.userId);
+    if (!professionalId) return res.status(404).json({ error: 'Professional profile not found' });
+
+    const enrollment = await prisma.achEnrollment.findUnique({ where: { professionalId } });
+    return res.json({ data: enrollment ? {
+      status: enrollment.status,
+      requestedAt: enrollment.requestedAt,
+      submittedAt: enrollment.submittedAt,
+      verifiedAt: enrollment.verifiedAt,
+      rejectionReason: enrollment.rejectionReason,
+    } : { status: 'NOT_REQUESTED' } });
+  } catch (error) {
+    console.error('GET /api/worker/ach-enrollment error:', error);
+    return res.status(500).json({ error: 'Failed to load ACH enrollment' });
+  }
+});
+
+const achEnrollmentSchema = z.object({
+  legalName: z.string().trim().min(2).max(120),
+  bankName: z.string().trim().min(2).max(120),
+  accountType: z.enum(['CHECKING', 'SAVINGS']),
+  routingNumber: z.string().regex(/^\d{9}$/, 'Routing number must contain 9 digits.'),
+  accountNumber: z.string().regex(/^\d{4,17}$/, 'Account number must contain 4 to 17 digits.'),
+  confirmAccountNumber: z.string(),
+  zelleContact: z.string().trim().max(254, 'Zelle contact must be 254 characters or fewer.').optional().default(''),
+  signatureName: z.string().trim().min(2).max(120),
+  authorizationText: z.string().min(1),
+}).superRefine((value, context) => {
+  if (value.accountNumber !== value.confirmAccountNumber) {
+    context.addIssue({ code: 'custom', path: ['confirmAccountNumber'], message: 'Account numbers do not match.' });
+  }
+  if (value.signatureName.toLowerCase() !== value.legalName.toLowerCase()) {
+    context.addIssue({ code: 'custom', path: ['signatureName'], message: 'Signature must match the legal name.' });
+  }
+  if (value.authorizationText !== ACH_AUTHORIZATION_TEXT) {
+    context.addIssue({ code: 'custom', path: ['authorizationText'], message: 'The authorization text must be accepted exactly.' });
+  }
+});
+
+app.post('/api/worker/ach-enrollment', requireRole('PROFESSIONAL'), achUpload.single('supportingDocument'), async (req: AuthedRequest, res) => {
+  req.body.routingNumber = String(req.body.routingNumber || '').replace(/[\s-]/g, '');
+  req.body.accountNumber = String(req.body.accountNumber || '').replace(/[\s-]/g, '');
+  req.body.confirmAccountNumber = String(req.body.confirmAccountNumber || '').replace(/[\s-]/g, '');
+  const parsed = achEnrollmentSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+
+  const file = req.file;
+  if (!file) return res.status(400).json({ error: 'Upload a voided check or a clear snapshot showing the account number and routing number.' });
+  if (!['application/pdf', 'image/jpeg', 'image/png'].includes(file.mimetype)) {
+    return res.status(400).json({ error: 'Supporting document must be a PDF, JPG, or PNG.' });
+  }
+
+  try {
+    const professionalId = await getProfessionalProfileIdForUser(req.authUser!.userId);
+    if (!professionalId) return res.status(404).json({ error: 'Professional profile not found' });
+    const current = await prisma.achEnrollment.findUnique({ where: { professionalId } });
+    if (!current || !['REQUESTED', 'REJECTED', 'UPDATE_REQUESTED'].includes(current.status)) {
+      return res.status(409).json({ error: 'An ACH enrollment request is not currently available.' });
+    }
+
+    const professional = await prisma.professionalProfile.findUnique({ where: { id: professionalId }, include: { user: true } });
+    if (!professional) return res.status(404).json({ error: 'Professional profile not found' });
+    const submittedAt = new Date();
+    const authorizationPdf = await createAchAuthorizationPdf({
+      legalName: parsed.data.legalName,
+      bankName: parsed.data.bankName,
+      accountType: parsed.data.accountType,
+      routingNumber: parsed.data.routingNumber,
+      accountNumber: parsed.data.accountNumber,
+      zelleContact: parsed.data.zelleContact,
+      signatureName: parsed.data.signatureName,
+      authorizationText: parsed.data.authorizationText,
+      submittedAt,
+    });
+    const fileName = `Wezen-ACH-Authorization-${submittedAt.toISOString().slice(0, 10)}.pdf`;
+    const uploaded = await uploadBufferToCandidateAchFolder({
+      firstName: professional.user.firstName,
+      lastName: professional.user.lastName,
+      professionalId,
+      fileName,
+      buffer: authorizationPdf,
+      mimeType: 'application/pdf',
+    });
+
+    const updated = await prisma.achEnrollment.update({
+      where: { id: current.id },
+      data: {
+        status: 'SUBMITTED',
+        submittedAt,
+        rejectionReason: null,
+      },
+    });
+
+    await prisma.professionalDocument.create({
+      data: {
+        professionalId,
+        uploadedByUserId: req.authUser!.userId,
+        category: 'ACH',
+        name: uploaded.name,
+        fileUrl: uploaded.webUrl,
+        storageProvider: 'ONEDRIVE',
+        oneDriveItemId: uploaded.itemId,
+        oneDriveWebUrl: uploaded.webUrl,
+        oneDrivePath: `${uploaded.folderPath}/${uploaded.name}`,
+        oneDriveFolder: uploaded.folderPath,
+        mimeType: 'application/pdf',
+        status: 'PENDING',
+      },
+    });
+    const supporting = await uploadBufferToCandidateAchFolder({
+      firstName: professional.user.firstName,
+      lastName: professional.user.lastName,
+      professionalId,
+      fileName: `Supporting-${file.originalname}`,
+      buffer: file.buffer,
+      mimeType: file.mimetype,
+    });
+    await prisma.professionalDocument.create({
+      data: {
+        professionalId,
+        uploadedByUserId: req.authUser!.userId,
+        category: 'ACH',
+        name: supporting.name,
+        fileUrl: supporting.webUrl,
+        storageProvider: 'ONEDRIVE',
+        oneDriveItemId: supporting.itemId,
+        oneDriveWebUrl: supporting.webUrl,
+        oneDrivePath: `${supporting.folderPath}/${supporting.name}`,
+        oneDriveFolder: supporting.folderPath,
+        mimeType: file.mimetype,
+        status: 'PENDING',
+      },
+    });
+
+    await createAchAuditEvent({ enrollmentId: updated.id, actorUserId: req.authUser!.userId, action: 'SUBMITTED', metadataJson: { documentStoredInOneDrive: true }, req });
+    const admins = await prisma.user.findMany({ where: { role: UserRole.INTERNAL_ADMIN, isActive: true }, select: { id: true, email: true, notificationEmail: true, notifyWorkerReadyForReview: true } });
+    await Promise.all(admins.map(async (admin) => {
+      if (admin.notifyWorkerReadyForReview) await createAdminNotification({ userId: admin.id, type: NotificationType.ACH_ENROLLMENT_SUBMITTED, title: 'ACH enrollment submitted', message: 'A worker submitted an ACH enrollment for payroll review.' });
+      await sendEmail({ to: admin.notificationEmail || admin.email, subject: 'Wezen Staffing – ACH and Zelle payment information submitted', html: '<p>A worker submitted ACH and Zelle payment information for payroll review. Sign in to the internal portal to review it.</p>', text: 'A worker submitted ACH and Zelle payment information for payroll review. Sign in to the internal portal to review it.' });
+    }));
+    return res.json({ data: { status: updated.status, submittedAt: updated.submittedAt } });
+  } catch (error) {
+    console.error('POST /api/worker/ach-enrollment error:', error instanceof Error ? error.message : 'unknown');
+    return res.status(500).json({ error: 'ACH enrollment could not be securely stored.' });
+  }
+});
+
 
 app.put('/api/worker/notification-settings', requireRole('PROFESSIONAL'), async (req: AuthedRequest, res) => {
   try {
@@ -5479,6 +5962,7 @@ app.get('/api/worker/agreements', requireRole('PROFESSIONAL'), async (req: Authe
         regularPayRateCents: agreement.regularPayRateCents,
         overtimePayRateCents: agreement.overtimePayRateCents,
         doublePayRateCents: agreement.doublePayRateCents,
+        documentHash: agreement.unsignedDocumentHash,
         consentText: agreement.status === 'SENT' ? ICA_CONSENT_TEXT : null,
         downloadAvailable: agreement.status === 'SIGNED' && Boolean(agreement.signedDocumentItemId),
         createdAt: agreement.createdAt,
@@ -5487,6 +5971,48 @@ app.get('/api/worker/agreements', requireRole('PROFESSIONAL'), async (req: Authe
   } catch (error) {
     console.error('GET /api/worker/agreements error:', error);
     res.status(500).json({ error: 'Failed to fetch worker agreements' });
+  }
+});
+
+app.get('/api/worker/agreements/:agreementId/preview', requireRole('PROFESSIONAL'), async (req: AuthedRequest, res) => {
+  try {
+    const professionalId = await getProfessionalProfileIdForUser(req.authUser!.userId);
+    if (!professionalId) return res.status(404).json({ error: 'Professional profile not found' });
+    const agreement = await prisma.professionalAgreement.findFirst({
+      where: { id: String(req.params.agreementId), professionalId, status: 'SENT' },
+    });
+    if (!agreement?.sentAt || !agreement.roleSnapshot || !agreement.unsignedDocumentHash ||
+        agreement.regularPayRateCents == null || agreement.overtimePayRateCents == null || agreement.doublePayRateCents == null) {
+      return res.status(404).json({ error: 'An issued agreement is not available for review.' });
+    }
+    const version = String(req.query.version || '');
+    if (version && version !== agreement.unsignedDocumentHash) {
+      return res.status(409).json({ error: 'Your agreement has changed. Refresh its status and review the newly issued agreement.' });
+    }
+    const profile = await prisma.professionalProfile.findUnique({ where: { id: professionalId }, include: { user: true } });
+    if (!profile) return res.status(404).json({ error: 'Professional profile not found' });
+    const snapshot = {
+      agreementId: agreement.id,
+      role: agreement.roleSnapshot as 'CNA' | 'LVN' | 'RN',
+      workerName: `${profile.user.firstName || ''} ${profile.user.lastName || ''}`.trim(),
+      workerEmail: profile.user.email,
+      address: [profile.addressLine1, profile.addressLine2, profile.city, profile.state, profile.zipCode].filter(Boolean).join(', '),
+      regularPayRateCents: agreement.regularPayRateCents,
+      overtimePayRateCents: agreement.overtimePayRateCents,
+      doublePayRateCents: agreement.doublePayRateCents,
+      sentAt: agreement.sentAt,
+    };
+    const pdf = await createUnsignedIca(snapshot);
+    if (sha256(pdf) !== agreement.unsignedDocumentHash) {
+      return res.status(409).json({ error: 'The issued ICA could not be verified. Please ask Wezen Staffing to reissue it.' });
+    }
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', 'inline; filename="Wezen-issued-ICA.pdf"');
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.send(pdf);
+  } catch (error) {
+    console.error('GET /api/worker/agreements/:agreementId/preview error:', error);
+    return res.status(500).json({ error: 'The agreement could not be opened. Please try again.' });
   }
 });
 
@@ -5510,6 +6036,8 @@ const signAgreementSchema = z.object({
   signerName: z.string().trim().min(2).max(120),
   signerEmail: z.email(),
   signatureDataUrl: z.string().regex(/^data:image\/png;base64,[A-Za-z0-9+/=]+$/).max(1_500_000),
+  agreementId: z.string().min(1).optional(),
+  expectedDocumentHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   consentAccepted: z.literal(true),
 });
 
@@ -5538,6 +6066,10 @@ app.post('/api/worker/agreements/sign', requireRole('PROFESSIONAL'), async (req:
         agreement.regularPayRateCents == null || agreement.overtimePayRateCents == null || agreement.doublePayRateCents == null ||
         !agreement.unsignedDocumentHash) {
       return res.status(409).json({ error: 'Your ICA is not ready for signature. Please contact Wezen Staffing.' });
+    }
+    if ((parsed.data.agreementId && parsed.data.agreementId !== agreement.id) ||
+        (parsed.data.expectedDocumentHash && parsed.data.expectedDocumentHash !== agreement.unsignedDocumentHash)) {
+      return res.status(409).json({ error: 'Your agreement has changed. Refresh its status and review the newly issued agreement before signing.' });
     }
     const signerName = parsed.data.signerName;
     const signerEmail = profile.user.email;
@@ -5595,7 +6127,7 @@ const documents = await prisma.professionalDocument.findMany({
 
 const hasDocuments = documents.length > 0;
 
-if (hasDocuments) {
+    if (hasDocuments) {
   await prisma.professionalProfile.update({
     where: { id: professionalId },
     data: {
@@ -5605,6 +6137,46 @@ if (hasDocuments) {
 
   console.log(`Worker ${professionalId} is READY_FOR_REVIEW`);
 }
+
+    try {
+      const professionalName = snapshot.workerName || signerEmail;
+      const admins = await prisma.user.findMany({
+        where: {
+          role: 'INTERNAL_ADMIN',
+          isActive: true,
+          notifyAgreementSigned: true,
+        },
+        select: {
+          id: true,
+          email: true,
+          notificationEmail: true,
+        },
+      });
+
+      await Promise.all(
+        admins.map((admin) =>
+          createAdminNotification({
+            userId: admin.id,
+            type: 'GENERAL',
+            title: 'ICA signed',
+            message: `${professionalName} signed the Independent Contractor Agreement.`,
+          })
+        )
+      );
+
+      await Promise.all(
+        admins.map((admin) =>
+          sendEmail({
+            to: admin.notificationEmail || admin.email,
+            subject: `ICA signed: ${professionalName}`,
+            html: `<p><strong>${professionalName}</strong> signed the Independent Contractor Agreement on ${signedAt.toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}.</p><p>The completed agreement is available in the worker's profile in the Wezen Staffing admin portal.</p>`,
+            text: `${professionalName} signed the Independent Contractor Agreement. The completed agreement is available in the worker's profile in the Wezen Staffing admin portal.`,
+          })
+        )
+      );
+    } catch (notificationError) {
+      console.error('ICA signed admin notification failed:', notificationError);
+    }
 
     res.json({
       data: {
@@ -5626,10 +6198,13 @@ if (hasDocuments) {
 
 
 app.post('/api/worker/documents/upload', upload.single('file'), requireRole('PROFESSIONAL'), async (req: AuthedRequest, res) => {
+  let uploadedItemId: string | null = null;
+  let documentSaved = false;
+
   try {
     const userId = req.authUser!.userId;
     const bodyProfessionalId = String(req.body.professionalId || '');
-    const category = String(req.body.category || '');
+    const category = normalizeDocumentCategory(req.body.category);
     const name = String(req.body.name || '');
     const expiresAtRaw = String(req.body.expiresAt || '').trim();
 
@@ -5645,6 +6220,10 @@ app.post('/api/worker/documents/upload', upload.single('file'), requireRole('PRO
 
     if (!category) {
       return res.status(400).json({ error: 'category is required' });
+    }
+
+    if (!acceptedDocumentCategories.has(category)) {
+      return res.status(400).json({ error: 'Unsupported document category' });
     }
 
     if (!req.file) {
@@ -5689,6 +6268,7 @@ app.post('/api/worker/documents/upload', upload.single('file'), requireRole('PRO
       localFilePath: req.file.path,
       mimeType: req.file.mimetype,
     });
+    uploadedItemId = uploaded.itemId;
 
     const document = await prisma.professionalDocument.create({
       data: {
@@ -5707,6 +6287,7 @@ app.post('/api/worker/documents/upload', upload.single('file'), requireRole('PRO
         expiresAt,
       },
     });
+    documentSaved = true;
 
     try {
       await fs.promises.unlink(req.file.path);
@@ -5898,7 +6479,28 @@ app.post('/api/worker/documents/upload', upload.single('file'), requireRole('PRO
     });
   } catch (error) {
     console.error('POST /api/worker/documents/upload error:', error);
-    return res.status(500).json({ error: 'Failed to upload document' });
+
+    if (uploadedItemId && !documentSaved) {
+      try {
+        await deleteOneDriveDocumentItems([uploadedItemId]);
+      } catch (cleanupError) {
+        console.error('Failed to remove orphaned OneDrive upload:', cleanupError);
+      }
+    }
+
+    if (req.file?.path) {
+      try {
+        await fs.promises.unlink(req.file.path);
+      } catch (cleanupError: any) {
+        if (cleanupError?.code !== 'ENOENT') {
+          console.warn('Failed to remove temp upload file after error:', cleanupError);
+        }
+      }
+    }
+
+    return res.status(500).json({
+      error: 'The document could not be saved. Please try again.',
+    });
   }
 });
 
@@ -6271,7 +6873,7 @@ app.get('/api/admin/workers/:professionalId', requireRole('INTERNAL_ADMIN'), asy
           notes: doc.notes,
           fileUrl: doc.fileUrl,
           createdAt: doc.createdAt,
-          facilityShareable: !isSensitiveIdentityDocument(doc),
+          facilityShareable: getFacilityShareableDocuments(worker.documents).some((item) => item.id === doc.id),
         })),
         agreements: worker.agreements.map((agreement) => ({
           id: agreement.id,
@@ -6308,6 +6910,99 @@ const adminRejectDocumentSchema = z.object({
 
 const adminResetWorkerPasswordSchema = z.object({
   newPassword: z.string().min(8),
+});
+
+app.post('/api/admin/workers/:professionalId/ach/request', requireRole('INTERNAL_ADMIN'), async (req: AuthedRequest, res) => {
+  try {
+    const professionalId = String(req.params.professionalId || '');
+    const worker = await prisma.professionalProfile.findUnique({ where: { id: professionalId }, include: { user: true } });
+    if (!worker) return res.status(404).json({ error: 'Worker not found' });
+
+    const now = new Date();
+    const enrollment = await prisma.achEnrollment.upsert({
+      where: { professionalId },
+      create: { professionalId, status: 'REQUESTED', requestedAt: now },
+      update: { status: 'REQUESTED', requestedAt: now, rejectionReason: null },
+    });
+
+    await createAchAuditEvent({ enrollmentId: enrollment.id, actorUserId: req.authUser!.userId, action: 'REQUESTED', metadataJson: {}, req });
+    await createWorkerNotification({ professionalId, type: NotificationType.ACH_ENROLLMENT_REQUESTED, title: 'Payment information requested', message: 'Wezen Staffing asked you to securely complete your ACH and Zelle payment information in the worker portal.' });
+    const webBaseUrl = process.env.FRONTEND_URL || 'https://wezenstaffing.com';
+    await sendEmail({
+      to: worker.user.email,
+      subject: 'Wezen Staffing – ACH and Zelle Payment Information Request',
+      html: `<div style="font-family:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#0f172a;max-width:640px;margin:auto"><img src="${webBaseUrl}/logo.png" alt="Wezen Staffing" width="280" style="display:block;width:280px;height:auto"><h2 style="color:#0f172a">Set up your payment information</h2><p>Hello ${worker.user.firstName || ''},</p><p>Wezen Staffing has requested that you securely complete your ACH Direct Deposit Authorization and provide a Zelle mobile number or email address if you would like to receive payments through Zelle.</p><p><a href="${webBaseUrl}/worker/ach" style="display:inline-block;background:#0891b2;color:white;padding:12px 18px;border-radius:999px;text-decoration:none;font-weight:600">Complete Payment Enrollment</a></p><p>For your security, please do not send payment information or bank documents by email. Wezen Staffing does not initiate payments through this website; payroll staff use the company bank ACH portal or Zelle process.</p><p>Thank you,<br><strong>Wezen Staffing</strong></p></div>`,
+      text: `Wezen Staffing has requested that you complete your ACH Direct Deposit Authorization and provide a Zelle mobile number or email address if you would like to receive payments through Zelle. Sign in securely at ${webBaseUrl}/worker/ach. Do not send payment information or bank documents by email. Wezen Staffing does not initiate payments through this website; payroll staff use the company bank ACH portal or Zelle process.`,
+    });
+    return res.json({ data: { status: enrollment.status, requestedAt: enrollment.requestedAt } });
+  } catch (error) {
+    console.error('POST /api/admin/workers/:professionalId/ach/request error:', error instanceof Error ? error.message : 'unknown');
+    return res.status(500).json({ error: 'Failed to send ACH enrollment request' });
+  }
+});
+
+app.get('/api/admin/workers/:professionalId/ach', requireRole('INTERNAL_ADMIN'), async (req: AuthedRequest, res) => {
+  if (!(await requireAchPayrollAdmin(req, res))) return;
+  try {
+    const enrollment = await prisma.achEnrollment.findUnique({ where: { professionalId: String(req.params.professionalId || '') } });
+    return res.json({ data: enrollment ? {
+      status: enrollment.status,
+      requestedAt: enrollment.requestedAt,
+      submittedAt: enrollment.submittedAt,
+      verifiedAt: enrollment.verifiedAt,
+      rejectionReason: enrollment.rejectionReason,
+    } : { status: 'NOT_REQUESTED' } });
+  } catch (error) {
+    console.error('GET /api/admin/workers/:professionalId/ach error:', error);
+    return res.status(500).json({ error: 'Failed to load ACH enrollment' });
+  }
+});
+
+app.post('/api/admin/workers/:professionalId/ach/verify', requireRole('INTERNAL_ADMIN'), async (req: AuthedRequest, res) => {
+  if (!(await requireAchPayrollAdmin(req, res))) return;
+  try {
+    const professionalId = String(req.params.professionalId || '');
+    const enrollment = await prisma.achEnrollment.findUnique({ where: { professionalId } });
+    if (!enrollment || enrollment.status !== 'SUBMITTED') return res.status(409).json({ error: 'Only submitted ACH enrollments can be verified.' });
+    const updated = await prisma.achEnrollment.update({ where: { id: enrollment.id }, data: { status: 'VERIFIED', verifiedAt: new Date(), verifiedByUserId: req.authUser!.userId } });
+    await createAchAuditEvent({ enrollmentId: updated.id, actorUserId: req.authUser!.userId, action: 'VERIFIED', metadataJson: { documentReviewCompleted: true }, req });
+    return res.json({ data: { status: updated.status, verifiedAt: updated.verifiedAt } });
+  } catch (error) {
+    console.error('POST /api/admin/workers/:professionalId/ach/verify error:', error);
+    return res.status(500).json({ error: 'Failed to verify ACH enrollment' });
+  }
+});
+
+app.post('/api/admin/workers/:professionalId/ach/reject', requireRole('INTERNAL_ADMIN'), async (req: AuthedRequest, res) => {
+  if (!(await requireAchPayrollAdmin(req, res))) return;
+  const reason = z.string().trim().min(3).max(500).safeParse(req.body?.reason);
+  if (!reason.success) return res.status(400).json({ error: 'A rejection reason is required.' });
+  try {
+    const enrollment = await prisma.achEnrollment.findUnique({ where: { professionalId: String(req.params.professionalId || '') } });
+    if (!enrollment) return res.status(404).json({ error: 'ACH enrollment not found' });
+    const updated = await prisma.achEnrollment.update({ where: { id: enrollment.id }, data: { status: 'REJECTED', rejectedAt: new Date(), rejectionReason: reason.data, verifiedAt: null, verifiedByUserId: null } });
+    await createAchAuditEvent({ enrollmentId: updated.id, actorUserId: req.authUser!.userId, action: 'REJECTED', metadataJson: { reason: reason.data }, req });
+    await createWorkerNotification({ professionalId: String(req.params.professionalId || ''), type: NotificationType.ACH_ENROLLMENT_UPDATE_REQUESTED, title: 'ACH enrollment needs an update', message: 'Please review the ACH enrollment feedback in your worker portal and submit corrected information.' });
+    return res.json({ data: { status: updated.status } });
+  } catch (error) {
+    console.error('POST /api/admin/workers/:professionalId/ach/reject error:', error);
+    return res.status(500).json({ error: 'Failed to reject ACH enrollment' });
+  }
+});
+
+app.post('/api/admin/workers/:professionalId/ach/request-update', requireRole('INTERNAL_ADMIN'), async (req: AuthedRequest, res) => {
+  if (!(await requireAchPayrollAdmin(req, res))) return;
+  try {
+    const enrollment = await prisma.achEnrollment.findUnique({ where: { professionalId: String(req.params.professionalId || '') } });
+    if (!enrollment) return res.status(404).json({ error: 'ACH enrollment not found' });
+    const updated = await prisma.achEnrollment.update({ where: { id: enrollment.id }, data: { status: 'UPDATE_REQUESTED' } });
+    await createAchAuditEvent({ enrollmentId: updated.id, actorUserId: req.authUser!.userId, action: 'UPDATE_REQUESTED', metadataJson: {}, req });
+    await createWorkerNotification({ professionalId: String(req.params.professionalId || ''), type: NotificationType.ACH_ENROLLMENT_UPDATE_REQUESTED, title: 'ACH information update requested', message: 'Payroll requested an updated direct deposit authorization in your worker portal.' });
+    return res.json({ data: { status: updated.status } });
+  } catch (error) {
+    console.error('POST /api/admin/workers/:professionalId/ach/request-update error:', error);
+    return res.status(500).json({ error: 'Failed to request ACH update' });
+  }
 });
 
 app.post('/api/admin/workers/:professionalId/reset-password', requireRole('INTERNAL_ADMIN'), async (req: AuthedRequest, res) => {
@@ -6579,7 +7274,7 @@ app.get('/api/admin/workers/:professionalId/documents', requireRole('INTERNAL_AD
 app.post('/api/admin/workers/:professionalId/documents/upload', upload.single('file'), requireRole('INTERNAL_ADMIN'), async (req: AuthedRequest, res) => {
   try {
     const professionalId = String(req.params.professionalId || '');
-    const category = String(req.body.category || '').trim();
+    const category = normalizeDocumentCategory(req.body.category);
     const name = String(req.body.name || '').trim();
     const expiresAtRaw = String(req.body.expiresAt || '').trim();
     const replaceExisting = String(req.body.replaceExisting || '').toLowerCase() === 'true';
@@ -6590,6 +7285,10 @@ app.post('/api/admin/workers/:professionalId/documents/upload', upload.single('f
 
     if (!category) {
       return res.status(400).json({ error: 'category is required' });
+    }
+
+    if (!acceptedDocumentCategories.has(category)) {
+      return res.status(400).json({ error: 'Unsupported document category' });
     }
 
     if (!req.file) {
@@ -6677,19 +7376,23 @@ app.post('/api/admin/workers/:professionalId/documents/upload', upload.single('f
       },
     });
 
-    await createAdminAuditLog({
-      actorUserId: req.authUser!.userId,
-      action: 'ADMIN_DOCUMENT_UPLOADED',
-      entityType: 'ProfessionalDocument',
-      entityId: document.id,
-      summary: `Admin uploaded ${category} for worker ${professional.user.email}`,
-      detailsJson: {
-        professionalId,
-        workerEmail: professional.user.email,
-        category,
-        replaceExisting,
-      },
-    });
+    try {
+      await createAdminAuditLog({
+        actorUserId: req.authUser!.userId,
+        action: 'ADMIN_DOCUMENT_UPLOADED',
+        entityType: 'ProfessionalDocument',
+        entityId: document.id,
+        summary: `Admin uploaded ${category} for worker ${professional.user.email}`,
+        detailsJson: {
+          professionalId,
+          workerEmail: professional.user.email,
+          category,
+          replaceExisting,
+        },
+      });
+    } catch (auditError) {
+      console.error('Admin document upload audit log failed:', auditError);
+    }
 
     return res.status(201).json({ data: document });
   } catch (error) {
@@ -6720,6 +7423,17 @@ app.post('/api/admin/documents/:documentId/approve', requireRole('INTERNAL_ADMIN
         },
       },
     });
+
+    try {
+      await createWorkerNotification({
+        professionalId: updated.professionalId,
+        type: 'GENERAL',
+        title: 'Document approved',
+        message: 'A document you submitted has been approved. Open Documents to see the updated status.',
+      });
+    } catch (notificationError) {
+      console.error('Worker document approved notification failed:', notificationError);
+    }
 
     const profile = await prisma.professionalProfile.findUnique({
       where: { id: updated.professionalId },
@@ -7272,17 +7986,21 @@ app.delete('/api/admin/workers/:professionalId', requireRole('INTERNAL_ADMIN'), 
       }
     }
     let deletedOneDriveDocumentCount = 0;
-    if (oneDriveItemIds.length) {
+    let deletedOneDriveFolderCount = 0;
+    if (oneDriveFolders.length) {
+      for (const folder of oneDriveFolders) {
+        if (await deleteOneDriveFolderByPath(folder)) {
+          deletedOneDriveFolderCount += 1;
+        }
+      }
+      deletedOneDriveDocumentCount = oneDriveItemIds.length;
+    } else if (oneDriveItemIds.length) {
       const protectedDocuments = await prisma.professionalDocument.findMany({
         where: { professionalId: { not: professionalId }, oneDriveItemId: { not: null } },
         select: { oneDriveItemId: true },
       });
       const protectedItemIds = protectedDocuments.map((document) => document.oneDriveItemId).filter((value): value is string => Boolean(value));
       deletedOneDriveDocumentCount = await deleteOneDriveDocumentItems(oneDriveItemIds, protectedItemIds);
-    } else if (oneDriveFolders.length) {
-      return res.status(409).json({
-        error: 'This legacy account has OneDrive folder references but no document item IDs, so its files cannot be deleted safely.',
-      });
     }
 
     await prisma.professionalDocument.deleteMany({
@@ -7313,7 +8031,7 @@ app.delete('/api/admin/workers/:professionalId', requireRole('INTERNAL_ADMIN'), 
       actorUserId: req.authUser?.userId,
       action: 'WORKER_DELETED', entityType: 'ProfessionalProfile', entityId: professionalId,
       summary: `Deleted ${worker.isTestAccount ? 'test ' : ''}worker ${worker.user.email}`,
-      detailsJson: { email: worker.user.email, isTestAccount: worker.isTestAccount, oneDriveFolders, deletedOneDriveDocumentCount },
+      detailsJson: { email: worker.user.email, isTestAccount: worker.isTestAccount, oneDriveFolders, deletedOneDriveDocumentCount, deletedOneDriveFolderCount },
     });
 
     res.json({
@@ -7322,7 +8040,8 @@ app.delete('/api/admin/workers/:professionalId', requireRole('INTERNAL_ADMIN'), 
         deletedUserId: worker.userId,
         email: worker.user.email,
         deletedOneDriveDocumentCount,
-        retainedOneDriveFolders: oneDriveFolders,
+        deletedOneDriveFolderCount,
+        retainedOneDriveFolders: [],
       },
     });
   } catch (error) {
@@ -9491,6 +10210,532 @@ app.delete('/api/admin/shifts/:shiftId', requireRole('INTERNAL_ADMIN'), async (r
   }
 });
 
+const DEFAULT_SCHEDULING_WORKBOOK_URL = 'https://wezenstaffing-my.sharepoint.com/:x:/r/personal/lexya_wezenstaffing_com1/_layouts/15/Doc.aspx?sourcedoc=%7BAC6EA2EF-24FE-4833-A381-4974C3FE099E%7D&file=Wezen%20Staff%20Schedules.xlsx&action=default&mobileredirect=true&DefaultItemOpen=1';
+
+function normalizedPersonName(value: string) {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function normalizedFacilityName(value: string) {
+  return value.toLowerCase().replace(/\b(healthcare|health care|center|facility|the)\b/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+async function performSchedulingWorkbookRefresh(actorUserId: string) {
+  const configuredPath = process.env.SCHEDULING_WORKBOOK_PATH?.trim();
+  const configuredUrl = process.env.SCHEDULING_WORKBOOK_URL?.trim();
+  let buffer: Buffer;
+  if (configuredPath) {
+    buffer = await downloadOneDriveFileByPath(configuredPath, process.env.SCHEDULING_ONEDRIVE_USER?.trim());
+  } else {
+    try {
+      buffer = await downloadSharedOneDriveFileBuffer(configuredUrl || DEFAULT_SCHEDULING_WORKBOOK_URL);
+    } catch (sharedLinkError) {
+      const scheduleUser = process.env.SCHEDULING_ONEDRIVE_USER?.trim() || 'lexya@wezenstaffing.com';
+      try {
+        buffer = await downloadOneDriveFileByPath('Wezen Staff Schedules.xlsx', scheduleUser);
+      } catch {
+        throw sharedLinkError;
+      }
+    }
+  }
+  const parsed = await parseScheduleWorkbookOffThread(buffer);
+  if (!parsed.rows.length) throw new Error('The workbook was read, but no scheduling availability rows were found.');
+
+  const [facilities, professionals] = await Promise.all([
+    prisma.facility.findMany({ where: { isActive: true }, select: { id: true, name: true } }),
+    prisma.professionalProfile.findMany({
+      include: { user: { select: { firstName: true, lastName: true } } },
+    }),
+  ]);
+  const professionalByName = new Map(
+    professionals.map((professional) => [
+      normalizedPersonName(`${professional.user.firstName || ''} ${professional.user.lastName || ''}`),
+      professional.id,
+    ])
+  );
+  const facilityForHint = (hint: string) => {
+    const normalizedHint = normalizedFacilityName(hint);
+    return facilities.find((facility) => {
+      const name = normalizedFacilityName(facility.name);
+      return name === normalizedHint || name.startsWith(normalizedHint) || normalizedHint.startsWith(name);
+    })?.id || null;
+  };
+
+  const imported = await prisma.schedulingImport.create({
+    data: {
+      workbookName: configuredPath?.split('/').pop() || 'Wezen Staff Schedules.xlsx',
+      sourceUser: process.env.MS_ONEDRIVE_USER || null,
+      status: 'COMPLETE',
+      sheetNames: parsed.sheetNames,
+      rowCount: parsed.rows.length,
+      warningCount: parsed.warnings.length,
+      warningsJson: parsed.warnings,
+      importedById: actorUserId,
+    },
+  });
+
+  for (let offset = 0; offset < parsed.rows.length; offset += 1000) {
+    await prisma.schedulingAvailability.createMany({
+      data: parsed.rows.slice(offset, offset + 1000).map((row) => ({
+        importId: imported.id,
+        facilityId: facilityForHint(row.facilityHint),
+        sheetName: row.sheetName,
+        candidateName: row.candidateName,
+        clinicianRole: row.clinicianRole,
+        shiftType: row.shiftType,
+        shiftTimeLabel: row.shiftTimeLabel,
+        date: row.date,
+        status: row.status,
+        rawValue: row.rawValue,
+        fillColor: row.fillColor,
+        note: row.note,
+        sourceCell: row.sourceCell,
+        sourceRow: row.sourceRow,
+        sourceColumn: row.sourceColumn,
+        professionalId: professionalByName.get(normalizedPersonName(row.candidateName)) || null,
+      })),
+    });
+  }
+
+  await prisma.schedulingImport.deleteMany({ where: { id: { not: imported.id } } });
+  await createAdminAuditLog({
+    actorUserId,
+    action: 'SCHEDULING_WORKBOOK_REFRESHED',
+    entityType: 'SchedulingImport',
+    entityId: imported.id,
+    summary: `Refreshed ${parsed.sheetNames.length} schedule sheet(s) with ${parsed.rows.length} availability cells.`,
+    detailsJson: { sheetNames: parsed.sheetNames, warningCount: parsed.warnings.length },
+  });
+  return imported;
+}
+
+let schedulingRefreshPromise: ReturnType<typeof performSchedulingWorkbookRefresh> | null = null;
+
+async function refreshSchedulingWorkbook(actorUserId: string) {
+  if (schedulingRefreshPromise) return schedulingRefreshPromise;
+  schedulingRefreshPromise = performSchedulingWorkbookRefresh(actorUserId).finally(() => {
+    schedulingRefreshPromise = null;
+  });
+  return schedulingRefreshPromise;
+}
+
+async function getRecentSchedulingImport(actorUserId: string) {
+  const cacheMinutes = Math.max(1, Number(process.env.SCHEDULING_CACHE_MINUTES || 10));
+  const recentAfter = new Date(Date.now() - cacheMinutes * 60_000);
+  const recent = await prisma.schedulingImport.findFirst({
+    where: { status: 'COMPLETE', importedAt: { gte: recentAfter } },
+    orderBy: { importedAt: 'desc' },
+  });
+  return recent || refreshSchedulingWorkbook(actorUserId);
+}
+
+app.post('/api/admin/scheduling/refresh', requireRole('INTERNAL_ADMIN'), async (req: AuthedRequest, res) => {
+  try {
+    const imported = await refreshSchedulingWorkbook(req.authUser!.userId);
+    res.json({ data: imported });
+  } catch (error: any) {
+    console.error('POST /api/admin/scheduling/refresh error:', error?.response?.data || error);
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to refresh the scheduling workbook' });
+  }
+});
+
+app.get('/api/admin/scheduling/status', requireRole('INTERNAL_ADMIN'), async (_req: AuthedRequest, res) => {
+  const latestImport = await prisma.schedulingImport.findFirst({ orderBy: { importedAt: 'desc' } });
+  res.json({ data: { latestImport } });
+});
+
+const schedulingProposalSchema = z.object({
+  shiftId: z.string().min(1),
+  requestText: z.string().trim().max(1000).optional(),
+});
+
+const facilityCoverageRequestSchema = z.object({
+  message: z.string().trim().min(3).max(500),
+});
+
+function californiaDate(offsetDays = 0) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(new Date());
+  const part = (type: string) => parts.find((item) => item.type === type)?.value || '';
+  const date = new Date(`${part('year')}-${part('month')}-${part('day')}T00:00:00.000Z`);
+  date.setUTCDate(date.getUTCDate() + offsetDays);
+  return date;
+}
+
+function interpretCoverageRequest(message: string) {
+  const text = message.toLowerCase();
+  const shiftType = /\bnoc\b|\bnight\b/.test(text) ? ShiftType.NOC : /\bpm\b|\bevening\b/.test(text) ? ShiftType.PM : /\bam\b|\bmorning\b/.test(text) ? ShiftType.AM : null;
+  const role = /\brn\b|registered nurse/.test(text) ? ClinicianRole.RN : /\blvn\b|licensed vocational|\bnurse\b/.test(text) ? ClinicianRole.LVN : ClinicianRole.CNA;
+  const numberWord: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6 };
+  const numericMatch = text.match(/\b([1-9]\d?)\b/);
+  const wordMatch = Object.keys(numberWord).find((word) => new RegExp(`\\b${word}\\b`).test(text));
+  const workersNeeded = Math.min(20, numericMatch ? Number(numericMatch[1]) : wordMatch ? numberWord[wordMatch] : 1);
+  const dateReference = /\btomorrow\b/.test(text) ? 'tomorrow' : /\btoday\b/.test(text) ? 'today' : null;
+  const date = dateReference ? californiaDate(dateReference === 'tomorrow' ? 1 : 0) : null;
+  return { shiftType, role, workersNeeded, date, dateReference };
+}
+
+async function finishFacilityCoverageSearch(proposalId: string, actorUserId: string, forceRefresh = false) {
+  try {
+    const proposal = await prisma.schedulingProposal.findUnique({ where: { id: proposalId }, include: { facility: true } });
+    if (!proposal) return;
+    const latestImport = forceRefresh ? await refreshSchedulingWorkbook(actorUserId) : await getRecentSchedulingImport(actorUserId);
+    const dayStart = new Date(proposal.shiftDate); dayStart.setUTCHours(0, 0, 0, 0);
+    const dayEnd = new Date(dayStart); dayEnd.setUTCDate(dayEnd.getUTCDate() + 1);
+    const isTestFacility = normalizedFacilityName(proposal.facility.name).startsWith('test');
+    const rows = await prisma.schedulingAvailability.findMany({
+      where: {
+        importId: latestImport.id, date: { gte: dayStart, lt: dayEnd }, shiftType: proposal.shiftType,
+        ...(isTestFacility ? { sheetName: { startsWith: 'SKY', mode: 'insensitive' as const } } : { facilityId: proposal.facilityId }),
+      },
+      orderBy: [{ candidateName: 'asc' }],
+    });
+    const candidates = rows
+      .filter((row) => ['AVAILABLE', 'UNKNOWN', 'REPLACEMENT_REQUIRED'].includes(row.status))
+      .map((row) => ({
+        name: row.candidateName, availability: row.status, source: `${row.sheetName}!${row.sourceCell}`,
+        note: row.note, requiresConfirmation: row.status !== 'AVAILABLE', professionalId: row.professionalId,
+        facilityMatchFallback: isTestFacility,
+      }))
+      .sort((a, b) => (a.availability === 'AVAILABLE' ? -1 : 1) - (b.availability === 'AVAILABLE' ? -1 : 1));
+    const dateLabel = dayStart.toISOString().slice(0, 10);
+    const candidateIds = [...new Set(candidates
+      .filter((candidate) => candidate.availability === 'AVAILABLE' && candidate.professionalId)
+      .map((candidate) => candidate.professionalId!))];
+    const registeredProfessionals = candidateIds.length
+      ? await prisma.professionalProfile.findMany({
+          where: { id: { in: candidateIds }, role: proposal.clinicianRole, approvedByWezen: true, user: { isActive: true } },
+          include: { user: true },
+        })
+      : [];
+    const registeredById = new Map(registeredProfessionals.map((professional) => [professional.id, professional]));
+    const outreachLimit = Math.min(10, Math.max(proposal.workersNeeded, proposal.workersNeeded * 2));
+    const registeredSuggestions = candidateIds
+      .map((id) => registeredById.get(id))
+      .filter((professional): professional is NonNullable<typeof professional> => Boolean(professional))
+      .slice(0, outreachLimit);
+    if (registeredSuggestions.length) {
+      await prisma.$transaction([
+        prisma.schedulingProposal.update({ where: { id: proposal.id }, data: { status: 'WAITING_WORKER', candidateData: candidates, sourceImportId: latestImport.id } }),
+        prisma.coverageCandidateCheck.createMany({
+          data: registeredSuggestions.map((professional) => {
+            const suggested = candidates.find((candidate) => candidate.professionalId === professional.id)!;
+            return { proposalId: proposal.id, professionalId: professional.id, candidateName: suggested.name, sourceCell: suggested.source };
+          }),
+          skipDuplicates: true,
+        }),
+      ]);
+      await Promise.all(registeredSuggestions.map((professional) => createWorkerNotification({
+        professionalId: professional.id, type: NotificationType.GENERAL, title: 'AI availability check',
+        message: `${proposal.facility.name} would like you for a ${proposal.clinicianRole} ${proposal.shiftType} shift on ${dateLabel}. Are you available, and may I confirm you to the facility? Open AI Shift Requests to answer.`,
+      })));
+      await createAdminAuditLog({ actorUserId, action: 'REGISTERED_CANDIDATE_AVAILABILITY_REQUESTED', entityType: 'SchedulingProposal', entityId: proposal.id, summary: `Asked ${registeredSuggestions.length} registered worker(s) to confirm availability.`, detailsJson: { candidateContacted: true, candidateContactCount: registeredSuggestions.length, facilityNotified: false, shiftAssigned: false } });
+      return;
+    }
+    await prisma.schedulingProposal.update({ where: { id: proposal.id }, data: { status: 'ADMIN_REVIEW', candidateData: candidates, sourceImportId: latestImport.id } });
+    const admins = await prisma.user.findMany({ where: { role: UserRole.INTERNAL_ADMIN, isActive: true }, select: { id: true } });
+    const top = candidates.slice(0, 8).map((candidate) => `${candidate.name} (${candidate.availability}; ${candidate.source}${candidate.note ? `; note: ${candidate.note}` : ''})`).join(' • ');
+    const alertMessage = candidates.length
+      ? `${proposal.facility.name} requested ${proposal.workersNeeded} ${proposal.clinicianRole} for ${proposal.shiftType} on ${dateLabel}. Spreadsheet findings: ${top}. Review and confirm before anyone is contacted.`
+      : `${proposal.facility.name} requested ${proposal.workersNeeded} ${proposal.clinicianRole} for ${proposal.shiftType} on ${dateLabel}. No available candidates were found in the spreadsheet. Review manually.`;
+    await Promise.all(admins.map((admin) => createAdminNotification({ userId: admin.id, type: NotificationType.GENERAL, title: 'Facility coverage request', message: alertMessage })));
+    await createAdminAuditLog({ actorUserId, action: 'FACILITY_COVERAGE_SEARCH_COMPLETED', entityType: 'SchedulingProposal', entityId: proposal.id, summary: `Spreadsheet search completed for ${proposal.facility.name}; ${candidates.length} candidate(s) sent to internal admins.`, detailsJson: { candidateCount: candidates.length, outboundCandidateMessages: 0, outboundFacilityMessages: 0 } });
+  } catch (error) {
+    console.error('finishFacilityCoverageSearch error:', error);
+    await prisma.schedulingProposal.update({ where: { id: proposalId }, data: { status: 'SEARCH_FAILED' } }).catch(() => undefined);
+    const admins = await prisma.user.findMany({ where: { role: UserRole.INTERNAL_ADMIN, isActive: true }, select: { id: true } }).catch(() => []);
+    await Promise.all(admins.map((admin) => createAdminNotification({ userId: admin.id, type: NotificationType.GENERAL, title: 'Coverage search needs attention', message: 'A facility submitted a coverage request, but the spreadsheet search failed. Please review it manually.' })));
+  }
+}
+
+app.post('/api/facility/coverage-assistant', requireRole('FACILITY_ADMIN', 'FACILITY_STAFF'), async (req: AuthedRequest, res) => {
+  try {
+    const input = facilityCoverageRequestSchema.parse(req.body);
+    const facilityId = await getFacilityIdForUser(req.authUser!.userId);
+    if (!facilityId) return res.status(404).json({ error: 'Facility account not found' });
+    const interpreted = interpretCoverageRequest(input.message);
+    if (!interpreted.shiftType) {
+      return res.status(400).json({ error: 'Please include AM, PM, or NOC in the request.' });
+    }
+    if (!interpreted.date) {
+      return res.status(400).json({ error: 'Please include today or tomorrow in the request.' });
+    }
+    const facility = await prisma.facility.findUnique({
+      where: { id: facilityId },
+      select: {
+        name: true,
+        defaultAmStartTimeLabel: true, defaultAmEndTimeLabel: true,
+        defaultPmStartTimeLabel: true, defaultPmEndTimeLabel: true,
+        defaultNocStartTimeLabel: true, defaultNocEndTimeLabel: true,
+      },
+    });
+    if (!facility) return res.status(404).json({ error: 'Facility account not found' });
+    const times = {
+      AM: { start: facility.defaultAmStartTimeLabel || '7:00 AM', end: facility.defaultAmEndTimeLabel || '3:30 PM' },
+      PM: { start: facility.defaultPmStartTimeLabel || '3:00 PM', end: facility.defaultPmEndTimeLabel || '11:30 PM' },
+      NOC: { start: facility.defaultNocStartTimeLabel || '11:00 PM', end: facility.defaultNocEndTimeLabel || '7:30 AM' },
+    };
+    const proposal = await prisma.schedulingProposal.create({
+      data: {
+        facilityId, createdById: req.authUser!.userId, status: 'SEARCHING', requestText: input.message,
+        shiftDate: interpreted.date, shiftType: interpreted.shiftType, clinicianRole: interpreted.role,
+        workersNeeded: interpreted.workersNeeded, candidateData: [],
+      },
+    });
+    await createAdminAuditLog({ actorUserId: req.authUser!.userId, action: 'FACILITY_COVERAGE_REQUESTED', entityType: 'SchedulingProposal', entityId: proposal.id, summary: `Facility requested ${interpreted.workersNeeded} ${interpreted.role} for ${interpreted.shiftType}.`, detailsJson: { originalMessage: input.message } });
+    res.status(202).json({
+      data: { id: proposal.id, facilityName: facility.name, role: interpreted.role, shiftType: interpreted.shiftType, workersNeeded: interpreted.workersNeeded, date: interpreted.date, shiftTime: times[interpreted.shiftType] },
+      message: 'Please wait while I confirm candidates. Wezen Staffing will follow up after internal review.',
+    });
+    void finishFacilityCoverageSearch(proposal.id, req.authUser!.userId);
+  } catch (error) {
+    if (error instanceof z.ZodError) return res.status(400).json({ error: 'Please describe the coverage you need.' });
+    console.error('POST /api/facility/coverage-assistant error:', error);
+    res.status(500).json({ error: 'Unable to submit the coverage request' });
+  }
+});
+
+app.get('/api/facility/coverage-assistant', requireRole('FACILITY_ADMIN', 'FACILITY_STAFF'), async (req: AuthedRequest, res) => {
+  const facilityId = await getFacilityIdForUser(req.authUser!.userId);
+  if (!facilityId) return res.status(404).json({ error: 'Facility account not found' });
+  const requests = await prisma.schedulingProposal.findMany({
+    where: { facilityId, shiftId: null }, select: { id: true, requestText: true, status: true, shiftDate: true, shiftType: true, clinicianRole: true, workersNeeded: true, createdAt: true },
+    orderBy: { createdAt: 'desc' }, take: 10,
+  });
+  res.json({ data: requests });
+});
+
+app.get('/api/admin/coverage-requests', requireRole('INTERNAL_ADMIN'), async (_req: AuthedRequest, res) => {
+  const requests = await prisma.schedulingProposal.findMany({
+    where: { shiftId: null }, include: { facility: true }, orderBy: { createdAt: 'desc' }, take: 50,
+  });
+  res.json({ data: requests });
+});
+
+app.post('/api/admin/coverage-requests/:requestId/retry', requireRole('INTERNAL_ADMIN'), async (req: AuthedRequest, res) => {
+  const requestId = String(req.params.requestId);
+  const request = await prisma.schedulingProposal.findUnique({ where: { id: requestId } });
+  if (!request || request.shiftId) return res.status(404).json({ error: 'Coverage request not found' });
+  await prisma.schedulingProposal.update({ where: { id: request.id }, data: { status: 'SEARCHING', candidateData: [] } });
+  res.status(202).json({ message: 'Spreadsheet search restarted. Suggested candidates will appear automatically.' });
+  void finishFacilityCoverageSearch(request.id, req.authUser!.userId, true);
+});
+
+app.get('/api/worker/coverage-checks', requireRole('PROFESSIONAL'), async (req: AuthedRequest, res) => {
+  const professional = await prisma.professionalProfile.findUnique({ where: { userId: req.authUser!.userId } });
+  if (!professional) return res.status(404).json({ error: 'Professional profile not found' });
+  const checks = await prisma.coverageCandidateCheck.findMany({
+    where: { professionalId: professional.id },
+    include: { proposal: { include: { facility: true } } }, orderBy: { createdAt: 'desc' }, take: 20,
+  });
+  res.json({ data: checks.map((check) => ({
+    id: check.id, status: check.status, candidateName: check.candidateName, sentAt: check.sentAt,
+    facilityName: check.proposal.facility.name, role: check.proposal.clinicianRole,
+    shiftType: check.proposal.shiftType, shiftDate: check.proposal.shiftDate,
+  })) });
+});
+
+const coverageResponseSchema = z.object({ response: z.enum(['YES', 'NO']) });
+app.post('/api/worker/coverage-checks/:checkId/respond', requireRole('PROFESSIONAL'), async (req: AuthedRequest, res) => {
+  try {
+    const input = coverageResponseSchema.parse(req.body);
+    const professional = await prisma.professionalProfile.findUnique({ where: { userId: req.authUser!.userId } });
+    if (!professional) return res.status(404).json({ error: 'Professional profile not found' });
+    const check = await prisma.coverageCandidateCheck.findFirst({
+      where: { id: String(req.params.checkId), professionalId: professional.id, status: 'PENDING' },
+      include: { proposal: { include: { facility: true } } },
+    });
+    if (!check) return res.status(404).json({ error: 'Pending availability request not found' });
+    if (input.response === 'YES') {
+      const progress = await prisma.$transaction(async (tx) => {
+        await tx.coverageCandidateCheck.update({ where: { id: check.id }, data: { status: 'ACCEPTED', respondedAt: new Date() } });
+        const acceptedCount = await tx.coverageCandidateCheck.count({ where: { proposalId: check.proposalId, status: 'ACCEPTED' } });
+        const isFilled = acceptedCount >= check.proposal.workersNeeded;
+        await tx.schedulingProposal.update({
+          where: { id: check.proposalId },
+          data: {
+            status: isFilled ? 'APPROVED' : 'WAITING_WORKER',
+            reviewNote: check.candidateName,
+            ...(isFilled ? { reviewedAt: new Date() } : {}),
+          },
+        });
+        return { acceptedCount, isFilled };
+      });
+      await createFacilityNotification({
+        facilityId: check.proposal.facilityId, type: NotificationType.GENERAL, title: 'Coverage candidate confirmed',
+        message: `${check.candidateName} confirmed availability for your ${check.proposal.clinicianRole} ${check.proposal.shiftType} request on ${check.proposal.shiftDate.toISOString().slice(0, 10)}. ${progress.isFilled ? `You now have ${progress.acceptedCount} confirmed candidate${progress.acceptedCount === 1 ? '' : 's'} for ${check.proposal.workersNeeded} requested.` : `${progress.acceptedCount} of ${check.proposal.workersNeeded} requested candidate${check.proposal.workersNeeded === 1 ? '' : 's'} have confirmed so far.`}`,
+        pushData: { route: '/app/facility/ai-staffing/index.html' },
+      });
+      await createAdminAuditLog({ actorUserId: req.authUser!.userId, action: 'REGISTERED_CANDIDATE_CONFIRMED_COVERAGE', entityType: 'SchedulingProposal', entityId: check.proposalId, summary: `${check.candidateName} consented to be confirmed to ${check.proposal.facility.name}.`, detailsJson: { facilityNotified: true, candidateConsented: true, shiftAssigned: false } });
+      return res.json({ message: 'Thank you. Your availability was confirmed to the facility; no shift was automatically assigned.' });
+    }
+    const progress = await prisma.$transaction(async (tx) => {
+      await tx.coverageCandidateCheck.update({ where: { id: check.id }, data: { status: 'DECLINED', respondedAt: new Date() } });
+      const [acceptedCount, pendingCount] = await Promise.all([
+        tx.coverageCandidateCheck.count({ where: { proposalId: check.proposalId, status: 'ACCEPTED' } }),
+        tx.coverageCandidateCheck.count({ where: { proposalId: check.proposalId, status: 'PENDING' } }),
+      ]);
+      const status = acceptedCount >= check.proposal.workersNeeded ? 'APPROVED' : pendingCount > 0 ? 'WAITING_WORKER' : 'ADMIN_REVIEW';
+      await tx.schedulingProposal.update({ where: { id: check.proposalId }, data: { status } });
+      return { status };
+    });
+    if (progress.status === 'ADMIN_REVIEW') {
+      const admins = await prisma.user.findMany({ where: { role: UserRole.INTERNAL_ADMIN, isActive: true }, select: { id: true } });
+      await Promise.all(admins.map((admin) => createAdminNotification({ userId: admin.id, type: NotificationType.GENERAL, title: 'Coverage candidates declined', message: `${check.candidateName} was the final pending candidate for ${check.proposal.facility.name}'s ${check.proposal.shiftType} request. Please review the remaining spreadsheet candidates.` })));
+    }
+    res.json({ message: 'Thank you. Wezen Staffing will look for another candidate.' });
+  } catch (error) {
+    if (error instanceof z.ZodError) return res.status(400).json({ error: 'Choose Yes or No.' });
+    res.status(500).json({ error: 'Unable to save your response' });
+  }
+});
+
+const coverageApprovalSchema = z.object({
+  candidateName: z.string().trim().min(1).max(200),
+  adminNote: z.string().trim().max(500).optional(),
+});
+app.post('/api/admin/coverage-requests/:requestId/approve', requireRole('INTERNAL_ADMIN'), async (req: AuthedRequest, res) => {
+  try {
+    const input = coverageApprovalSchema.parse(req.body);
+    const requestId = String(req.params.requestId);
+    const request = await prisma.schedulingProposal.findUnique({ where: { id: requestId }, include: { facility: true } });
+    if (!request) return res.status(404).json({ error: 'Coverage request not found' });
+    if (request.status !== 'ADMIN_REVIEW') return res.status(400).json({ error: 'This request is not ready for approval.' });
+    const candidates = Array.isArray(request.candidateData) ? request.candidateData as Array<{ name?: string }> : [];
+    if (!candidates.some((candidate) => candidate?.name === input.candidateName)) return res.status(400).json({ error: 'Select a candidate from the spreadsheet findings.' });
+    await prisma.schedulingProposal.update({
+      where: { id: request.id },
+      data: { status: 'APPROVED', reviewedById: req.authUser!.userId, reviewedAt: new Date(), reviewNote: input.adminNote || input.candidateName },
+    });
+    await createFacilityNotification({
+      facilityId: request.facilityId, type: NotificationType.GENERAL, title: 'Coverage request update',
+      message: `Wezen Staffing has identified ${input.candidateName} for your ${request.clinicianRole} ${request.shiftType} request on ${request.shiftDate.toISOString().slice(0, 10)}. Our team will confirm the remaining details with you.`,
+    });
+    await createAdminAuditLog({ actorUserId: req.authUser!.userId, action: 'FACILITY_COVERAGE_CANDIDATE_APPROVED', entityType: 'SchedulingProposal', entityId: request.id, summary: `Internal admin approved ${input.candidateName} for ${request.facility.name}.`, detailsJson: { candidateName: input.candidateName, facilityNotified: true, candidateContacted: false, shiftAssigned: false } });
+    res.json({ message: 'Candidate suggestion approved and shared with the facility. The candidate was not contacted or assigned.' });
+  } catch (error) {
+    if (error instanceof z.ZodError) return res.status(400).json({ error: 'Select a candidate to approve.' });
+    res.status(500).json({ error: 'Unable to approve candidate suggestion' });
+  }
+});
+
+app.post('/api/admin/scheduling/proposals', requireRole('INTERNAL_ADMIN'), async (req: AuthedRequest, res) => {
+  try {
+    const input = schedulingProposalSchema.parse(req.body);
+    const shift = await prisma.shift.findUnique({ where: { id: input.shiftId }, include: { facility: true } });
+    if (!shift) return res.status(404).json({ error: 'Shift not found' });
+    if (shift.status === ShiftStatus.CANCELLED || shift.status === ShiftStatus.COMPLETED) {
+      return res.status(400).json({ error: 'A proposal cannot be created for a cancelled or completed shift.' });
+    }
+
+    let latestImport = await prisma.schedulingImport.findFirst({ orderBy: { importedAt: 'desc' } });
+    if (!latestImport) latestImport = await refreshSchedulingWorkbook(req.authUser!.userId);
+    const dayStart = new Date(shift.date); dayStart.setUTCHours(0, 0, 0, 0);
+    const dayEnd = new Date(dayStart); dayEnd.setUTCDate(dayEnd.getUTCDate() + 1);
+
+    const [sheetRows, registeredAvailable, dnrs, conflicts] = await Promise.all([
+      prisma.schedulingAvailability.findMany({
+        where: { importId: latestImport.id, date: { gte: dayStart, lt: dayEnd }, shiftType: shift.shiftType,
+          OR: [{ facilityId: shift.facilityId }, { facilityId: null }] },
+      }),
+      prisma.workerAvailability.findMany({
+        where: { date: { gte: dayStart, lt: dayEnd }, shiftType: shift.shiftType,
+          professional: { role: shift.role, approvedByWezen: true, user: { isActive: true } } },
+        include: { professional: { include: { user: true } } },
+      }),
+      prisma.facilityDnr.findMany({ where: { facilityId: shift.facilityId }, select: { professionalId: true } }),
+      prisma.shiftRequest.findMany({
+        where: { status: RequestStatus.APPROVED, shiftId: { not: shift.id },
+          shift: { date: { gte: dayStart, lt: dayEnd }, shiftType: shift.shiftType } },
+        select: { professionalId: true },
+      }),
+    ]);
+    const excludedProfessionalIds = new Set([...dnrs, ...conflicts].map((item) => item.professionalId));
+    const candidates = new Map<string, any>();
+
+    for (const row of sheetRows) {
+      const key = normalizedPersonName(row.candidateName);
+      const excluded = row.status === 'UNRESPONSIVE' || row.status === 'UNAVAILABLE' || row.status === 'SCHEDULED';
+      const score = row.status === 'AVAILABLE' ? 100 : row.status === 'UNKNOWN' ? 25 : row.status === 'ALTERNATE_SHIFT' ? 15 : 0;
+      candidates.set(key, {
+        name: row.candidateName, professionalId: row.professionalId, registered: Boolean(row.professionalId),
+        availability: row.status, score, eligible: !excluded && score > 0,
+        outreachRequiresApproval: !row.professionalId || row.status === 'UNKNOWN',
+        reason: row.status === 'AVAILABLE' ? 'Green workbook cell: available' :
+          row.status === 'UNKNOWN' ? 'Blank workbook cell: availability must be confirmed' :
+          row.status === 'ALTERNATE_SHIFT' ? `Workbook says ${row.rawValue || 'alternate shift'}` :
+          row.status === 'REPLACEMENT_REQUIRED' ? 'Red workbook cell: replacement issue requires admin review' :
+          row.status === 'UNRESPONSIVE' ? 'Yellow workbook row: candidate is unresponsive' :
+          row.status === 'SCHEDULED' ? 'Already scheduled for this shift' : 'Workbook marks candidate unavailable',
+        source: `${row.sheetName}!${row.sourceCell}`, note: row.note,
+      });
+    }
+    for (const availability of registeredAvailable) {
+      const professional = availability.professional;
+      const name = `${professional.user.firstName || ''} ${professional.user.lastName || ''}`.trim() || professional.user.email;
+      const key = normalizedPersonName(name);
+      const blocked = excludedProfessionalIds.has(professional.id);
+      const existing = candidates.get(key);
+      candidates.set(key, {
+        ...(existing || {}), name, professionalId: professional.id, registered: true,
+        availability: blocked ? 'CONFLICT_OR_DNR' : 'AVAILABLE_IN_APP', score: blocked ? 0 : 120,
+        eligible: !blocked, outreachRequiresApproval: false,
+        reason: blocked ? 'Excluded because of a facility DNR or overlapping approved shift' : 'Confirmed available in the Wezen app',
+        source: 'Wezen app availability', note: availability.note || existing?.note || null,
+      });
+    }
+    const ranked = [...candidates.values()].sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+    const proposal = await prisma.schedulingProposal.create({
+      data: {
+        facilityId: shift.facilityId, shiftId: shift.id, createdById: req.authUser!.userId,
+        status: 'PENDING_REVIEW', requestText: input.requestText || null, shiftDate: shift.date,
+        shiftType: shift.shiftType, clinicianRole: shift.role, workersNeeded: shift.workersNeeded,
+        candidateData: ranked, sourceImportId: latestImport.id,
+      },
+      include: { facility: true, shift: true },
+    });
+    await createAdminAuditLog({
+      actorUserId: req.authUser!.userId, action: 'SCHEDULING_PROPOSAL_CREATED', entityType: 'SchedulingProposal',
+      entityId: proposal.id, summary: `Created a private scheduling proposal for ${shift.facility.name}.`,
+      detailsJson: { shiftId: shift.id, candidateCount: ranked.length, sourceImportId: latestImport.id },
+    });
+    res.status(201).json({ data: proposal });
+  } catch (error) {
+    if (error instanceof z.ZodError) return res.status(400).json({ error: 'Invalid scheduling request', details: error.issues });
+    console.error('POST /api/admin/scheduling/proposals error:', error);
+    res.status(500).json({ error: 'Failed to create scheduling proposal' });
+  }
+});
+
+app.get('/api/admin/scheduling/proposals', requireRole('INTERNAL_ADMIN'), async (_req: AuthedRequest, res) => {
+  const proposals = await prisma.schedulingProposal.findMany({
+    include: { facility: true, shift: true, createdBy: { select: { firstName: true, lastName: true, email: true } }, reviewedBy: { select: { firstName: true, lastName: true, email: true } } },
+    orderBy: { createdAt: 'desc' }, take: 50,
+  });
+  res.json({ data: proposals });
+});
+
+const schedulingReviewSchema = z.object({ status: z.enum(['APPROVED', 'REJECTED']), reviewNote: z.string().trim().max(1000).optional() });
+app.post('/api/admin/scheduling/proposals/:proposalId/review', requireRole('INTERNAL_ADMIN'), async (req: AuthedRequest, res) => {
+  try {
+    const input = schedulingReviewSchema.parse(req.body);
+    const proposal = await prisma.schedulingProposal.update({
+      where: { id: String(req.params.proposalId) },
+      data: { status: input.status, reviewNote: input.reviewNote || null, reviewedById: req.authUser!.userId, reviewedAt: new Date() },
+    });
+    await createAdminAuditLog({
+      actorUserId: req.authUser!.userId, action: `SCHEDULING_PROPOSAL_${input.status}`, entityType: 'SchedulingProposal',
+      entityId: proposal.id, summary: `${input.status === 'APPROVED' ? 'Approved' : 'Rejected'} scheduling proposal. No worker or facility was contacted.`,
+      detailsJson: { reviewNote: input.reviewNote || null, outboundActions: 0 },
+    });
+    res.json({ data: proposal, message: 'Review saved. No shifts were assigned and no notifications were sent.' });
+  } catch (error) {
+    if (error instanceof z.ZodError) return res.status(400).json({ error: 'Invalid review', details: error.issues });
+    res.status(500).json({ error: 'Failed to review scheduling proposal' });
+  }
+});
+
 app.get('/api/admin/shifts', requireRole('INTERNAL_ADMIN'), async (_req: AuthedRequest, res) => {
   try {
     const shifts = await prisma.shift.findMany({
@@ -11038,14 +12283,141 @@ await archive.finalize();
 
 
 const sendWorkerDocumentPackageSchema = z.object({
-  recipientEmail: z.string().trim().email(),
+  recipientEmail: z.string().trim().min(1),
   facilityId: z.string().trim().optional().nullable(),
   facilityName: z.string().trim().max(200).optional().nullable(),
   documentIds: z.array(z.string().min(1)).min(1),
+  includeCandidateContactInfo: z.boolean().optional().default(false),
+  message: z.string().trim().max(3000).optional().nullable(),
 });
 
-async function createZipBuffer(
+async function loadPackageDocumentBuffer(doc: any): Promise<Buffer | null> {
+  if (doc.storageProvider === 'ONEDRIVE' && doc.oneDriveItemId) {
+    return downloadOneDriveFileBuffer(doc.oneDriveItemId);
+  }
+
+  const filePath = getUploadsFilePathFromUrl(doc.fileUrl);
+  return fs.existsSync(filePath)
+    ? fsPromises.readFile(filePath)
+    : null;
+}
+
+type LoadedPackageDocument = {
+  doc: any;
+  buffer: Buffer;
+  fileName: string;
+};
+
+async function loadPackageDocuments(
   documents: Array<any>
+): Promise<LoadedPackageDocument[]> {
+  const loaded: LoadedPackageDocument[] = [];
+
+  // Download each OneDrive item exactly once for the whole send operation.
+  // Keeping this sequential also avoids Microsoft Graph throttling when a
+  // worker has many documents.
+  for (const doc of documents) {
+    const buffer = await loadPackageDocumentBuffer(doc);
+    if (!buffer) continue;
+
+    loaded.push({
+      doc,
+      buffer,
+      fileName: safeDownloadName(doc),
+    });
+  }
+
+  return loaded;
+}
+
+async function optimizePackageDocument(
+  buffer: Buffer,
+  doc: any,
+  fileName: string
+): Promise<{ buffer: Buffer; fileName: string; optimized: boolean }> {
+  if (buffer.length < 500 * 1024) {
+    return { buffer, fileName, optimized: false };
+  }
+
+  const mimeType = String(doc.mimeType || '').toLowerCase();
+  const extension = path.extname(fileName).toLowerCase();
+
+  try {
+    if (
+      mimeType.startsWith('image/') ||
+      ['.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif'].includes(extension)
+    ) {
+      const optimizedBuffer = await sharp(buffer)
+        .rotate()
+        .resize({
+          width: 1800,
+          height: 1800,
+          fit: 'inside',
+          withoutEnlargement: true,
+        })
+        .flatten({ background: '#ffffff' })
+        .jpeg({ quality: 76, mozjpeg: true })
+        .toBuffer();
+
+      if (optimizedBuffer.length < buffer.length) {
+        const optimizedName =
+          `${fileName.slice(0, fileName.length - extension.length)}.jpg`;
+        return {
+          buffer: optimizedBuffer,
+          fileName: optimizedName,
+          optimized: true,
+        };
+      }
+    }
+
+    if (mimeType === 'application/pdf' || extension === '.pdf') {
+      const tempDirectory = await fsPromises.mkdtemp(
+        path.join(os.tmpdir(), 'wezen-document-package-')
+      );
+      const inputPath = path.join(tempDirectory, 'input.pdf');
+      const outputPath = path.join(tempDirectory, 'output.pdf');
+
+      try {
+        await fsPromises.writeFile(inputPath, buffer);
+        await execFileAsync('gs', [
+          '-sDEVICE=pdfwrite',
+          '-dCompatibilityLevel=1.4',
+          '-dPDFSETTINGS=/ebook',
+          '-dDetectDuplicateImages=true',
+          '-dCompressFonts=true',
+          '-dNOPAUSE',
+          '-dQUIET',
+          '-dBATCH',
+          `-sOutputFile=${outputPath}`,
+          inputPath,
+        ], { timeout: 120_000 });
+
+        const optimizedBuffer = await fsPromises.readFile(outputPath);
+        if (optimizedBuffer.length < buffer.length) {
+          return {
+            buffer: optimizedBuffer,
+            fileName,
+            optimized: true,
+          };
+        }
+      } finally {
+        await fsPromises.rm(tempDirectory, { recursive: true, force: true });
+      }
+    }
+  } catch (error) {
+    console.warn('Document package optimization skipped for one file', {
+      documentId: doc.id,
+      name: doc.name,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+
+  return { buffer, fileName, optimized: false };
+}
+
+async function createZipBuffer(
+  documents: LoadedPackageDocument[],
+  optimizeDocuments = false
 ): Promise<Buffer> {
   const { PassThrough } = await import('stream');
 
@@ -11066,25 +12438,22 @@ async function createZipBuffer(
 
     (async () => {
       try {
-        for (const doc of documents) {
-          if (doc.storageProvider === 'ONEDRIVE' && doc.oneDriveItemId) {
-            const fileBuffer =
-              await downloadOneDriveFileBuffer(doc.oneDriveItemId);
+        for (const loaded of documents) {
+          const packaged = optimizeDocuments
+            ? await optimizePackageDocument(
+                loaded.buffer,
+                loaded.doc,
+                loaded.fileName
+              )
+            : {
+                buffer: loaded.buffer,
+                fileName: loaded.fileName,
+                optimized: false,
+              };
 
-            archive.append(fileBuffer, {
-              name: safeDownloadName(doc),
-            });
-
-            continue;
-          }
-
-          const filePath = getUploadsFilePathFromUrl(doc.fileUrl);
-
-          if (fs.existsSync(filePath)) {
-            archive.file(filePath, {
-              name: safeDownloadName(doc),
-            });
-          }
+          archive.append(packaged.buffer, {
+            name: packaged.fileName,
+          });
         }
 
         await archive.finalize();
@@ -11106,6 +12475,19 @@ app.post(
         error: parsed.error.flatten(),
       });
     }
+
+    const recipientEmails = [...new Set(
+      parsed.data.recipientEmail.split(/[;,]/).map((email) => email.trim().toLowerCase()).filter(Boolean)
+    )];
+    const invalidRecipient = recipientEmails.find((email) => !z.string().email().safeParse(email).success);
+    if (!recipientEmails.length || recipientEmails.length > 10 || invalidRecipient) {
+      return res.status(400).json({
+        error: invalidRecipient
+          ? `Invalid recipient email: ${invalidRecipient}`
+          : 'Enter between 1 and 10 recipient email addresses.',
+      });
+    }
+    const recipientEmailHeader = recipientEmails.join(', ');
 
     try {
       const professionalId =
@@ -11195,13 +12577,70 @@ app.post(
       const zipName =
         `${safeWorkerFileName}_Documents_${dateLabel}.zip`;
 
-      const zipBuffer =
-        await createZipBuffer(selectedDocuments);
+      const packageStartedAt = Date.now();
+      console.info('Worker document package started', {
+        professionalId: worker.id,
+        documentCount: selectedDocuments.length,
+      });
+
+      const loadedDocuments =
+        await loadPackageDocuments(selectedDocuments);
+
+      console.info('Worker document package files loaded', {
+        professionalId: worker.id,
+        requestedCount: selectedDocuments.length,
+        loadedCount: loadedDocuments.length,
+        elapsedMs: Date.now() - packageStartedAt,
+      });
+
+      let zipBuffer =
+        await createZipBuffer(loadedDocuments);
 
       if (!zipBuffer.length) {
         return res.status(400).json({
           error:
             'The selected documents could not be added to the package.',
+        });
+      }
+
+      // SES v1 SendRawEmail has a 10 MB total message limit after MIME/base64
+      // encoding. Keep the raw ZIP conservatively below that. If the original
+      // package is too large, automatically reduce scans and PDFs before
+      // asking the admin to remove any documents.
+      const MAX_ATTACHMENT_BYTES =
+        6 * 1024 * 1024;
+      const originalZipSizeBytes =
+        zipBuffer.length;
+      let packageOptimized =
+        false;
+
+      if (zipBuffer.length > MAX_ATTACHMENT_BYTES) {
+        zipBuffer =
+          await createZipBuffer(loadedDocuments, true);
+        packageOptimized =
+          zipBuffer.length < originalZipSizeBytes;
+      }
+
+      if (zipBuffer.length > MAX_ATTACHMENT_BYTES) {
+        const documentSizes = loadedDocuments.map((loaded) => ({
+          name: loaded.doc.name,
+          sizeBytes: loaded.buffer.length,
+        }));
+        const largestDocuments =
+          documentSizes
+            .sort((a, b) => b.sizeBytes - a.sizeBytes)
+            .slice(0, 3)
+            .map((doc) => ({
+              name: doc.name,
+              sizeMB: Number((doc.sizeBytes / 1024 / 1024).toFixed(1)),
+            }));
+
+        return res.status(413).json({
+          error:
+            `The package is still too large after automatic document optimization. Please deselect one or more of the largest documents and try again. Largest: ${largestDocuments
+              .map((doc) => `${doc.name} (${doc.sizeMB} MB)`)
+              .join(', ')}.`,
+          largestDocuments,
         });
       }
 
@@ -11217,10 +12656,42 @@ app.post(
 
       const destinationLabel =
         facilityName ||
-        parsed.data.recipientEmail;
+        recipientEmailHeader;
 
       const subject =
         `${fullName} - Wezen Staffing Documents`;
+
+      const facilityMessage =
+        parsed.data.message?.trim() || null;
+
+      const candidateContactHtml =
+        parsed.data.includeCandidateContactInfo
+          ? `
+            <p><strong>Candidate contact information</strong><br />
+            Email: ${escapeHtml(worker.user.email)}
+            ${worker.user.phone ? `<br />Phone: ${escapeHtml(worker.user.phone)}` : ''}</p>
+          `
+          : '';
+
+      const candidateContactText =
+        parsed.data.includeCandidateContactInfo
+          ? [
+              'Candidate contact information',
+              `Email: ${worker.user.email}`,
+              worker.user.phone
+                ? `Phone: ${worker.user.phone}`
+                : '',
+              '',
+            ].filter(Boolean)
+          : [];
+
+      const facilityMessageHtml =
+        facilityMessage
+          ? `<p><strong>Message from Wezen Staffing</strong><br />${facilityMessage
+              .split(/\r?\n/)
+              .map((line) => escapeHtml(line))
+              .join('<br />')}</p>`
+          : '';
 
       const html = `
         <p>Hello,</p>
@@ -11234,7 +12705,15 @@ app.post(
             : ''
         }
 
+        ${facilityMessageHtml}
+
+        ${candidateContactHtml}
+
         <p>The documents are included in the attached ZIP package.</p>
+
+        ${packageOptimized
+          ? '<p><small>The attached files were automatically optimized for email delivery while preserving readability.</small></p>'
+          : ''}
 
         <p>If you need any additional documents or information, please contact Wezen Staffing.</p>
 
@@ -11249,7 +12728,18 @@ app.post(
           ? `Facility: ${facilityName}`
           : '',
         '',
+        ...(facilityMessage
+          ? [
+              'Message from Wezen Staffing',
+              facilityMessage,
+              '',
+            ]
+          : []),
+        ...candidateContactText,
         'The documents are included in the attached ZIP package.',
+        ...(packageOptimized
+          ? ['The attached files were automatically optimized for email delivery while preserving readability.', '']
+          : []),
         '',
         'If you need any additional documents or information, please contact Wezen Staffing.',
         '',
@@ -11259,24 +12749,8 @@ app.post(
         .filter(Boolean)
         .join('\n');
 
-      // Conservative attachment limit.
-      // If we later regularly exceed this, we can add a secure
-      // OneDrive sharing-link delivery mode.
-      // SES v1 SendRawEmail has a 10 MB total message limit AFTER
-      // MIME/base64 encoding. Keep the raw ZIP conservatively below that.
-      const MAX_ATTACHMENT_BYTES =
-        6 * 1024 * 1024;
-
-      if (zipBuffer.length > MAX_ATTACHMENT_BYTES) {
-        return res.status(413).json({
-          error:
-            'This document package is too large to email directly. The ZIP was archived to OneDrive. Please reduce the selected documents or use Download All.',
-          oneDriveWebUrl: uploaded.webUrl,
-        });
-      }
-
       await sendEmailWithAttachment({
-        to: parsed.data.recipientEmail,
+        to: recipientEmailHeader,
         subject,
         html,
         text,
@@ -11285,6 +12759,14 @@ app.post(
           contentType: 'application/zip',
           buffer: zipBuffer,
         },
+      });
+
+      console.info('Worker document package email sent', {
+        professionalId: worker.id,
+        documentCount: loadedDocuments.length,
+        zipSizeBytes: zipBuffer.length,
+        packageOptimized,
+        elapsedMs: Date.now() - packageStartedAt,
       });
 
       await createAdminAuditLog({
@@ -11296,10 +12778,16 @@ app.post(
           `Document package for ${fullName} sent to ${destinationLabel}`,
         detailsJson: {
           recipientEmail:
-            parsed.data.recipientEmail,
+            recipientEmailHeader,
+          recipientEmails,
           facilityId:
             parsed.data.facilityId || null,
           facilityName,
+          includeCandidateContactInfo:
+            parsed.data.includeCandidateContactInfo,
+          facilityMessage,
+          packageOptimized,
+          originalZipSizeBytes,
           documentIds:
             selectedDocuments.map((doc) => doc.id),
           documents:
@@ -11320,8 +12808,14 @@ app.post(
         data: {
           ok: true,
           recipientEmail:
-            parsed.data.recipientEmail,
+            recipientEmailHeader,
+          recipientEmails,
           facilityName,
+          includedCandidateContactInfo:
+            parsed.data.includeCandidateContactInfo,
+          includedMessage:
+            Boolean(facilityMessage),
+          packageOptimized,
           documentCount:
             selectedDocuments.length,
           zipName,

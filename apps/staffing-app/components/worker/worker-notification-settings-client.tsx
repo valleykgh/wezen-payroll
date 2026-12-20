@@ -34,6 +34,11 @@ export function WorkerNotificationSettingsClient() {
 
   async function saveSettings() {
     if (!profile?.id) return;
+    const miles = Number(radius);
+    if (!Number.isInteger(miles) || miles < 1) {
+      setMessage('Enter a whole number of miles, at least 1.');
+      return;
+    }
 
     setBusy(true);
     setMessage('');
@@ -43,7 +48,7 @@ export function WorkerNotificationSettingsClient() {
         method: 'PUT',
         body: JSON.stringify({
           openShiftAlertsEnabled: enabled,
-          openShiftAlertRadiusMiles: Number(radius || 50),
+          openShiftAlertRadiusMiles: miles,
         }),
       });
 
@@ -86,6 +91,7 @@ export function WorkerNotificationSettingsClient() {
         <input
           type="number"
           min={1}
+          step={1}
           value={radius}
           onChange={(e) => setRadius(e.target.value)}
           className="mt-2 w-full rounded-2xl border border-cyan-200 bg-white px-4 py-4 text-base font-bold"
@@ -95,7 +101,7 @@ export function WorkerNotificationSettingsClient() {
       <button
         type="button"
         onClick={saveSettings}
-        disabled={busy}
+        disabled={busy || !profile}
         className="mt-4 w-full rounded-2xl bg-cyan-600 px-5 py-4 text-base font-extrabold text-white disabled:opacity-60"
       >
         {busy ? 'Saving...' : 'Save Notification Settings'}

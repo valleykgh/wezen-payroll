@@ -1,14 +1,11 @@
+import BrandLogo from "./components/BrandLogo";
+
 export default function Home() {
   return (
     <div className="min-h-screen bg-slate-50">
       <header className="border-b border-slate-200 bg-white">
         <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-5">
-          <div>
-            <div className="text-lg font-bold text-slate-950">Wezen Payroll</div>
-            <div className="text-sm text-slate-500">
-              Secure payroll portal for Wezen Staffing
-            </div>
-          </div>
+          <BrandLogo />
         </div>
       </header>
 
@@ -29,7 +26,7 @@ export default function Home() {
               Wezen Staffing.
             </p>
 
-            <div className="mt-10 grid gap-4 sm:max-w-xl sm:grid-cols-2">
+            <div className="mt-10 grid gap-4 sm:max-w-xl">
               <a
                 href="/employee/login"
                 className="flex min-h-[120px] flex-col justify-center rounded-[1.75rem] bg-cyan-600 px-6 py-6 text-white shadow-sm transition hover:-translate-y-0.5 hover:bg-cyan-700"
@@ -45,20 +42,7 @@ export default function Home() {
                 </div>
               </a>
 
-              <a
-                href="/admin/login"
-                className="flex min-h-[120px] flex-col justify-center rounded-[1.75rem] border border-slate-200 bg-white px-6 py-6 text-slate-900 shadow-sm transition hover:-translate-y-0.5 hover:bg-slate-50"
-              >
-                <div className="text-sm font-semibold uppercase tracking-wide text-slate-500">
-                  Admin Portal
-                </div>
-                <div className="mt-2 text-2xl font-bold tracking-tight">
-                  Admin Login
-                </div>
-                <div className="mt-2 text-sm text-slate-600">
-                  Manage payroll operations, time entry, and payment flow.
-                </div>
-              </a>
+
             </div>
 
             <div className="mt-10 flex flex-wrap gap-4 text-sm text-slate-500">

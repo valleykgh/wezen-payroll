@@ -3,7 +3,7 @@ import { WorkerAvailabilityClient } from '@/components/worker/worker-availabilit
 
 export default function WorkerAvailabilityPage() {
   return (
-    <AppShell role="worker" title="Availability" subtitle="Set AM / PM / NOC availability.">
+    <AppShell role="worker" title="Availability" subtitle="Plan your month or choose individual days.">
       <WorkerAvailabilityClient />
     </AppShell>
   );

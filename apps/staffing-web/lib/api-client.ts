@@ -13,6 +13,15 @@ export function formatApiErrorText(text: string, fallback = 'Request failed') {
           ? parsed.message
           : fallback;
 
+    if (parsed?.error && typeof parsed.error === 'object') {
+      const fieldErrors = Object.entries(parsed.error.fieldErrors || {})
+        .flatMap(([field, messages]) => (Array.isArray(messages) ? messages.map((message) => `${field}: ${message}`) : []));
+      const formErrors = Array.isArray(parsed.error.formErrors) ? parsed.error.formErrors : [];
+      if (fieldErrors.length || formErrors.length) {
+        return [...fieldErrors, ...formErrors].join('\n');
+      }
+    }
+
     if (Array.isArray(parsed?.reasons) && parsed.reasons.length > 0) {
       return `${base}\n\n${parsed.reasons.map((reason: string) => `• ${reason}`).join('\n')}`;
     }

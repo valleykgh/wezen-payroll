@@ -29,6 +29,8 @@ export function ProfessionalSignupForm() {
   const [submitting, setSubmitting] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState('');
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
+  const [website, setWebsite] = useState('');
+  const [formStartedAt] = useState(() => Date.now());
 
   function update<K extends keyof typeof form>(key: K, value: (typeof form)[K]) {
     setForm((prev) => ({ ...prev, [key]: value }));
@@ -59,6 +61,8 @@ export function ProfessionalSignupForm() {
         state: form.state || undefined,
         zipCode: form.zipCode || undefined,
         turnstileToken,
+        website,
+        formStartedAt,
       });
 
       router.push('/worker/documents');
@@ -91,6 +95,19 @@ export function ProfessionalSignupForm() {
       ) : null}
 
       <div className="mt-6 grid gap-4 md:grid-cols-2">
+        <label
+          aria-hidden="true"
+          className="absolute -left-[10000px] top-auto h-px w-px overflow-hidden"
+        >
+          Website
+          <input
+            name="website"
+            value={website}
+            onChange={(e) => setWebsite(e.target.value)}
+            tabIndex={-1}
+            autoComplete="off"
+          />
+        </label>
         <FormField label="First name" htmlFor="firstName">
           <TextInput
             id="firstName"

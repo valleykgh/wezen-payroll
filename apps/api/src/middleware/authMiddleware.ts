@@ -1,3 +1,4 @@
+import {checkMicrosoftSession} from "../services/microsoftRuntime";
 import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import { readAuthToken } from "../auth";
@@ -18,7 +19,7 @@ export interface AuthRequest extends Request {
   user?: AuthUser;
 }
 
-export function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
+export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
   try {
     let token = readAuthToken(req);
 
@@ -50,8 +51,9 @@ export function requireAuth(req: AuthRequest, res: Response, next: NextFunction)
 });
     const payload = jwt.verify(token, secret) as any;
 
+    if(payload.purpose)return res.status(401).json({error:"Invalid session token"});
     const id = String(payload.sub || payload.id || payload.userId || "").trim();
-    const role = String(payload.role || "").trim().toUpperCase() as AppUserRole;
+    let role = String(payload.role || "").trim().toUpperCase() as AppUserRole;
     const employeeId =
       payload.employeeId == null ? null : String(payload.employeeId);
 
@@ -68,6 +70,7 @@ export function requireAuth(req: AuthRequest, res: Response, next: NextFunction)
       return res.status(401).json({ error: "Invalid token (bad role)" });
     }
 
+    if(payload.microsoftIdentityId){const binding=await checkMicrosoftSession(payload.microsoftIdentityId,payload.microsoftIdentityVersion,id);if(!binding)return res.status(403).json({error:"Permission denied. Contact your administrator."});role=binding.role as AppUserRole;}
     req.user = {
       id,
       role,

@@ -4,6 +4,8 @@ import React, { Suspense, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { apiFetch } from "../../lib/api";
 import { setSession, AuthedUser } from "../../lib/auth";
+import BrandLogo from "../../components/BrandLogo";
+import TurnstileWidget from "../../components/TurnstileWidget";
 
 type LoginResp = {
   user: AuthedUser;
@@ -19,6 +21,8 @@ function EmployeeLoginPageInner() {
   const [password, setPassword] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [turnstileToken, setTurnstileToken] = useState("");
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -26,10 +30,13 @@ function EmployeeLoginPageInner() {
     setBusy(true);
 
     try {
-      const data = await apiFetch<LoginResp>("/api/auth/login", {
+      if (!turnstileToken) {
+        throw new Error("Please complete the Cloudflare security verification.");
+      }
+      const data = await apiFetch<LoginResp>("/api/auth/web-login", {
         method: "POST",
         auth: false,
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify({ email, password, turnstileToken }),
       });
 
       if (data.user.role !== "EMPLOYEE") {
@@ -41,6 +48,8 @@ function EmployeeLoginPageInner() {
       router.replace(next);
     } catch (e: any) {
       setErr(e?.message || "Login failed");
+      setTurnstileToken("");
+      setTurnstileResetKey((value) => value + 1);
     } finally {
       setBusy(false);
     }
@@ -50,9 +59,10 @@ function EmployeeLoginPageInner() {
     <div className="min-h-screen bg-slate-50">
       <div className="mx-auto grid min-h-screen max-w-6xl gap-10 px-6 py-10 lg:grid-cols-[1fr_0.95fr] lg:items-center">
         <div>
+          <BrandLogo />
           <a
             href="/"
-            className="inline-flex items-center text-sm font-medium text-slate-500 transition hover:text-slate-900"
+            className="mt-8 inline-flex items-center text-sm font-medium text-slate-500 transition hover:text-slate-900"
           >
             ← Back to payroll home
           </a>
@@ -128,23 +138,22 @@ function EmployeeLoginPageInner() {
               />
             </label>
 
+            <div className="flex justify-center">
+              <TurnstileWidget
+                onVerify={setTurnstileToken}
+                resetKey={turnstileResetKey}
+              />
+            </div>
+
             <button
               type="submit"
-              disabled={busy}
+              disabled={busy || !turnstileToken}
               className="inline-flex items-center justify-center rounded-full bg-cyan-600 px-6 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-cyan-700 disabled:cursor-not-allowed disabled:opacity-60"
             >
               {busy ? "Signing in..." : "Sign In"}
             </button>
 
-            <div className="text-sm text-slate-500">
-              Admin?{" "}
-              <a
-                href="/admin/login"
-                className="font-semibold text-cyan-700 underline underline-offset-4"
-              >
-                Go to Admin Login
-              </a>
-            </div>
+
           </form>
         </div>
       </div>

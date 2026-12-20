@@ -1,5 +1,6 @@
+import { getMicrosoftGraphAccessToken as graphToken, isMicrosoftGraphConfigured } from "./microsoftGraphAuth";
 import { prisma } from "../prisma";
-import { parsePayrollWorkbooks } from "./paystubGenerator";
+import { parsePayrollWorkbooks, ParsedPayroll } from "./paystubGenerator";
 
 const GRAPH = "https://graph.microsoft.com/v1.0";
 
@@ -9,35 +10,53 @@ function required(name: string) {
   return value;
 }
 
-async function graphToken() {
-  const body = new URLSearchParams({
-    client_id: required("MS_CLIENT_ID"),
-    client_secret: required("MS_CLIENT_SECRET"),
-    scope: "https://graph.microsoft.com/.default",
-    grant_type: "client_credentials",
-  });
-  const response = await fetch(`https://login.microsoftonline.com/${encodeURIComponent(required("MS_TENANT_ID"))}/oauth2/v2.0/token`, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body,
-  });
-  if (!response.ok) throw new Error(`Microsoft sign-in failed (${response.status})`);
-  const json: any = await response.json();
-  if (!json.access_token) throw new Error("Microsoft did not return an access token");
-  return String(json.access_token);
-}
-
 async function graphJson(url: string, token: string) {
   const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
   if (!response.ok) throw new Error(`Microsoft Graph request failed (${response.status})`);
   return response.json() as Promise<any>;
 }
 
+function oneDriveOwner() {
+  return encodeURIComponent(required("MS_ONEDRIVE_USER"));
+}
+
+function configuredPayrollFolder() {
+  return String(process.env.PAYROLL_ONEDRIVE_FOLDER || "Payroll/Payroll Files/2026").replace(/^\/+|\/+$/g, "");
+}
+
+function payrollBrowserFolder() {
+  const explicitlyConfigured = String(process.env.PAYROLL_ONEDRIVE_BROWSER_FOLDER || "").trim();
+  if (explicitlyConfigured) return explicitlyConfigured.replace(/^\/+|\/+$/g, "");
+  return configuredPayrollFolder().replace(/\/(?:19|20)\d{2}$/, "");
+}
+
+function encodedPath(path: string) {
+  return path.split("/").filter(Boolean).map(encodeURIComponent).join("/");
+}
+
+async function driveItem(itemId: string, token: string) {
+  return graphJson(`${GRAPH}/users/${oneDriveOwner()}/drive/items/${encodeURIComponent(itemId)}?$select=id,name,size,lastModifiedDateTime,file,folder,parentReference`, token);
+}
+
+async function browserRoot(token: string) {
+  return graphJson(`${GRAPH}/users/${oneDriveOwner()}/drive/root:/${encodedPath(payrollBrowserFolder())}?$select=id,name,folder,parentReference`, token);
+}
+
+async function isWithinBrowserRoot(item: any, rootId: string, token: string) {
+  if (String(item.id) === rootId) return true;
+  let parentId = String(item.parentReference?.id || "");
+  for (let depth = 0; parentId && depth < 20; depth += 1) {
+    if (parentId === rootId) return true;
+    const parent = await driveItem(parentId, token);
+    parentId = String(parent.parentReference?.id || "");
+  }
+  return false;
+}
+
 async function listPayrollFiles(token: string) {
-  const owner = encodeURIComponent(required("MS_ONEDRIVE_USER"));
-  const folder = String(process.env.PAYROLL_ONEDRIVE_FOLDER || "Payroll/Payroll Files/2026")
-    .split("/").filter(Boolean).map(encodeURIComponent).join("/");
-  let url = `${GRAPH}/users/${owner}/drive/root:/${folder}:/children?$select=id,name,eTag,webUrl,lastModifiedDateTime,file`;
+  const owner = oneDriveOwner();
+  const folder = encodedPath(configuredPayrollFolder());
+  let url = `${GRAPH}/users/${owner}/drive/root:/${folder}:/children?$select=id,name,size,eTag,webUrl,lastModifiedDateTime,file`;
   const files: any[] = [];
   while (url) {
     const page = await graphJson(url, token);
@@ -54,6 +73,87 @@ async function download(itemId: string, token: string) {
   });
   if (!response.ok) throw new Error(`Could not download payroll workbook (${response.status})`);
   return Buffer.from(await response.arrayBuffer());
+}
+
+export type OneDrivePayrollFile = {
+  id: string;
+  name: string;
+  size: number;
+  lastModifiedDateTime: string | null;
+};
+
+export type OneDrivePayrollFolder = {
+  id: string;
+  name: string;
+};
+
+export async function listOneDrivePayrollFolder(folderId?: string): Promise<{
+  current: OneDrivePayrollFolder;
+  folders: OneDrivePayrollFolder[];
+  files: OneDrivePayrollFile[];
+}> {
+  const token = await graphToken();
+  const root = await browserRoot(token);
+  const current = folderId ? await driveItem(folderId, token) : root;
+  if (!current.folder || !(await isWithinBrowserRoot(current, String(root.id), token))) {
+    throw Object.assign(new Error("That folder is outside the configured payroll area"), { status: 403 });
+  }
+
+  let url = `${GRAPH}/users/${oneDriveOwner()}/drive/items/${encodeURIComponent(String(current.id))}/children?$select=id,name,size,lastModifiedDateTime,file,folder`;
+  const children: any[] = [];
+  while (url) {
+    const page = await graphJson(url, token);
+    children.push(...(page.value || []));
+    url = page["@odata.nextLink"] || "";
+  }
+
+  const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name, undefined, { numeric: true });
+  return {
+    current: { id: String(current.id), name: String(current.name) },
+    folders: children.filter((item) => item.folder).map((item) => ({ id: String(item.id), name: String(item.name) })).sort(byName),
+    files: children
+      .filter((item) => item.file && /\.xlsx$/i.test(item.name))
+      .map((item) => ({
+        id: String(item.id),
+        name: String(item.name),
+        size: Number(item.size || 0),
+        lastModifiedDateTime: item.lastModifiedDateTime ? String(item.lastModifiedDateTime) : null,
+      }))
+      .sort(byName),
+  };
+}
+
+export async function listOneDrivePayrollFiles(): Promise<OneDrivePayrollFile[]> {
+  const token = await graphToken();
+  const files = await listPayrollFiles(token);
+  return files
+    .map((item: any) => ({
+      id: String(item.id),
+      name: String(item.name),
+      size: Number(item.size || 0),
+      lastModifiedDateTime: item.lastModifiedDateTime ? String(item.lastModifiedDateTime) : null,
+    }))
+    .sort((a: OneDrivePayrollFile, b: OneDrivePayrollFile) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+}
+
+export async function downloadSelectedOneDrivePayrollFiles(itemIds: string[]) {
+  const uniqueIds = [...new Set(itemIds.map((id) => String(id).trim()).filter(Boolean))];
+  if (!uniqueIds.length) throw Object.assign(new Error("Select at least one OneDrive payroll file"), { status: 400 });
+  if (uniqueIds.length > 60) throw Object.assign(new Error("Select no more than 60 payroll files"), { status: 400 });
+
+  const token = await graphToken();
+  const root = await browserRoot(token);
+  const selected = await Promise.all(uniqueIds.map((id) => driveItem(id, token)));
+  for (const item of selected) {
+    if (!item.file || !/\.xlsx$/i.test(String(item.name)) || !(await isWithinBrowserRoot(item, String(root.id), token))) {
+      throw Object.assign(new Error("One or more selected files are outside the configured payroll area"), { status: 400 });
+    }
+  }
+
+  return Promise.all(selected.map(async (item: any) => ({
+    originalname: String(item.name),
+    buffer: await download(String(item.id), token),
+  })));
 }
 
 export type OneDrivePayrollSyncStatus = {
@@ -75,6 +175,17 @@ let syncStatus: OneDrivePayrollSyncStatus = {
   currentFile: null, warnings: [], error: null,
 };
 
+let payrollSnapshot: ParsedPayroll | null = null;
+
+export function getOneDrivePayrollSnapshot(): ParsedPayroll | null {
+  if (!payrollSnapshot) return null;
+  return {
+    employees: [...payrollSnapshot.employees],
+    records: payrollSnapshot.records.map((record) => ({ ...record })),
+    warnings: [...payrollSnapshot.warnings],
+  };
+}
+
 export function getOneDrivePayrollSyncStatus(): OneDrivePayrollSyncStatus {
   return { ...syncStatus, warnings: [...syncStatus.warnings] };
 }
@@ -89,6 +200,8 @@ export async function syncOneDrivePayroll() {
   const mapping = new Map(employees.map((employee) => [employee.payrollSourceName!.trim().toLocaleLowerCase(), employee.id]));
   let importedPeriods = 0;
   const warnings: string[] = [];
+  const snapshotRecords: ParsedPayroll["records"] = [];
+  const snapshotEmployees = new Map<string, string>();
   syncStatus = { ...syncStatus, filesFound: files.length, mappedEmployees: mapping.size };
 
   for (const item of files) {
@@ -97,6 +210,8 @@ export async function syncOneDrivePayroll() {
       const buffer = await download(item.id, token);
       const parsed = await parsePayrollWorkbooks([{ originalname: item.name, buffer }]);
       warnings.push(...parsed.warnings);
+      snapshotRecords.push(...parsed.records);
+      for (const employee of parsed.employees) snapshotEmployees.set(employee.trim().toLocaleLowerCase(), employee);
       const source = await prisma.payrollSourceFile.upsert({
         where: { driveItemId: item.id },
         update: { name: item.name, eTag: item.eTag || null, webUrl: item.webUrl || null, lastModified: item.lastModifiedDateTime ? new Date(item.lastModifiedDateTime) : null, syncedAt: new Date() },
@@ -129,7 +244,9 @@ export async function syncOneDrivePayroll() {
       };
     }
   }
-  return { filesFound: files.length, mappedEmployees: mapping.size, importedPeriods, warnings };
+  snapshotRecords.sort((a, b) => a.periodEnd.getTime() - b.periodEnd.getTime() || a.sourceFile.localeCompare(b.sourceFile));
+  payrollSnapshot = { records: snapshotRecords, employees: [...snapshotEmployees.values()].sort(), warnings: [...warnings] };
+  return { filesFound: files.length, mappedEmployees: mapping.size, importedPeriods, warnings, snapshotRecords: snapshotRecords.length };
 }
 
 let syncRunning = false;
@@ -148,7 +265,7 @@ export function queueOneDrivePayrollSync() {
         ...syncStatus, state: "completed", completedAt: new Date().toISOString(),
         currentFile: null, ...result, warnings: [...result.warnings],
       };
-      console.log("OneDrive payroll synchronization complete", { filesFound: result.filesFound, importedPeriods: result.importedPeriods, warnings: result.warnings.length });
+      console.log("OneDrive payroll synchronization complete", { filesFound: result.filesFound, importedPeriods: result.importedPeriods, snapshotRecords: result.snapshotRecords, warnings: result.warnings.length });
     })
     .catch((error) => {
       syncStatus = {
@@ -164,7 +281,7 @@ export function queueOneDrivePayrollSync() {
 }
 
 export function startOneDrivePayrollScheduler() {
-  if (!process.env.MS_TENANT_ID || !process.env.MS_CLIENT_ID || !process.env.MS_CLIENT_SECRET || !process.env.MS_ONEDRIVE_USER) return;
+  if (!isMicrosoftGraphConfigured() || !process.env.MS_ONEDRIVE_USER) return;
   const configured = Number(process.env.PAYROLL_SYNC_INTERVAL_MINUTES || 1440);
   const intervalMs = Math.max(5, Number.isFinite(configured) ? configured : 1440) * 60_000;
   const run = () => queueOneDrivePayrollSync();
@@ -173,3 +290,6 @@ export function startOneDrivePayrollScheduler() {
   const timer = setInterval(run, intervalMs);
   timer.unref();
 }
+
+// Reuse the existing protected website connection; no new credentials are introduced.
+export async function getOneDriveAccessToken(){return graphToken();}

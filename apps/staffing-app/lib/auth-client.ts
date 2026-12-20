@@ -1,3 +1,4 @@
+import { authErrorMessage } from '@/lib/auth-error';
 import { STAFFING_API_BASE_URL } from '@/lib/api-base';
 import { Preferences } from '@capacitor/preferences';
 
@@ -88,7 +89,7 @@ async function parseResponse<T>(res: Response): Promise<T> {
   const text = await res.text();
 
   if (!res.ok) {
-    throw new Error(text || 'Request failed');
+    throw new Error(authErrorMessage(text));
   }
 
   return text ? JSON.parse(text) : ({} as T);
@@ -145,66 +146,6 @@ export async function meRequest(): Promise<AuthMeResponse> {
 
   return parseResponse<AuthMeResponse>(res);
 }
-
-export async function registerProfessionalRequest(payload: {
-  email: string;
-  password: string;
-  firstName: string;
-  lastName: string;
-  phone?: string;
-  addressLine1?: string;
-  addressLine2?: string;
-  openShiftAlertsEnabled?: boolean;
-  openShiftAlertRadiusMiles?: number;
-  role: 'CNA' | 'LVN' | 'RN';
-  city?: string;
-  state?: string;
-  zipCode?: string;
-  ssnLast4: string;
-}) {
-  const res = await fetch(`${STAFFING_API_BASE_URL}/api/auth/register-professional`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    credentials: 'include',
-    body: JSON.stringify(payload),
-  });
-
-  const parsed = await parseResponse<any>(res);
-
-  if (parsed?.data?.token && typeof window !== 'undefined') {
-    await setStoredAuthToken(parsed.data.token);
-  }
-
-  return parsed;
-}
-
-export async function registerFacilityRequest(payload: {
-  email: string;
-  password: string;
-  firstName: string;
-  lastName: string;
-  inviteCode: string;
-}) {
-  const res = await fetch(`${STAFFING_API_BASE_URL}/api/auth/register-facility`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    credentials: 'include',
-    body: JSON.stringify(payload),
-  });
-
-  const parsed = await parseResponse<any>(res);
-
-  if (parsed?.data?.token && typeof window !== 'undefined') {
-    await setStoredAuthToken(parsed.data.token);
-  }
-
-  return parsed;
-}
-
 
 export async function forgotPasswordRequest(email: string) {
   const res = await fetch(`${STAFFING_API_BASE_URL}/api/auth/forgot-password`, {

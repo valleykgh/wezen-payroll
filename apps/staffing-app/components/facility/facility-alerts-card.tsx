@@ -70,7 +70,7 @@ export function FacilityAlertsCard() {
         {items.slice(0, 5).map((item) => (
           <Link
             key={item.id}
-            href={item.route}
+            href={`/app/facility/shift-detail/index.html?shiftId=${encodeURIComponent(item.shift.id)}`}
             className="block rounded-2xl bg-white/15 p-3 text-sm font-bold text-white"
           >
             {item.workerName} • {item.label}

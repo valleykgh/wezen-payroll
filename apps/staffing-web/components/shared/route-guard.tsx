@@ -63,7 +63,8 @@ if (currentUser.role === 'INTERNAL_ADMIN') {
       } catch {
         if (!mounted) return;
         setStatus('blocked');
-        router.replace(`/login?next=${encodeURIComponent(pathname || '/')}`);
+        const login=mode==='admin'?'/admin/login':mode==='facility'?'/facility/login':'/professional/login';
+        router.replace(`${login}?next=${encodeURIComponent(pathname || '/')}`);
       }
     }
 

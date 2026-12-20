@@ -15,6 +15,8 @@ const COOKIE_NAME = 'wezen_auth';
 
 export type AuthTokenPayload = {
   userId: string;
+  microsoftIdentityId?: string;
+  microsoftIdentityVersion?: string;
   role: string;
 };
 
@@ -29,7 +31,7 @@ export async function verifyPassword(password: string, hash: string) {
 export function signAuthToken(payload: AuthTokenPayload) {
   const secret: Secret = getJwtSecret();
   const options: SignOptions = {
-    expiresIn: '7d' as SignOptions['expiresIn'],
+    expiresIn: (payload.microsoftIdentityId?'1h':'7d') as SignOptions['expiresIn'],
   };
 
   return jwt.sign(payload, secret, options);

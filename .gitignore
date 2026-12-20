@@ -1,0 +1,36 @@
+# Local secrets and environment files
+.env
+.env.*
+!.env.example
+!**/.env.example
+apps/.env.local
+apps/api/.env
+apps/staffing-api/.env
+apps/staffing-web/.env*
+**/secrets/
+
+# Dependencies and generated build output
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+**/prisma/dist/
+.next/
+**/.next/
+coverage/
+*.tsbuildinfo
+
+# Local operating-system and tool files
+.DS_Store
+*.pkg
+admin-cookies.txt
+cookies.txt
+
+# Local scratch files accidentally created during operations
+q!
+wq!
+!
+1
+2
+@
+APPROVED

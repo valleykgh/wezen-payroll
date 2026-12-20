@@ -118,6 +118,8 @@ const [packageFacilityName, setPackageFacilityName] = useState('');
 const [packageRecipientEmail, setPackageRecipientEmail] = useState('');
 const [selectedDocumentIds, setSelectedDocumentIds] = useState<string[]>([]);
 const [packageMessage, setPackageMessage] = useState('');
+const [includeCandidateContactInfo, setIncludeCandidateContactInfo] = useState(false);
+const [packageFacilityNote, setPackageFacilityNote] = useState('');
 
 
   async function load(id: string) {
@@ -315,6 +317,20 @@ async function uploadAdminDocument() {
     }
   }
 
+  async function requestAchEnrollment() {
+    try {
+      setBusy(true);
+      const res = await fetch(`${STAFFING_API_BASE_URL}/api/admin/workers/${professionalId}/ach/request`, { method: 'POST', credentials: 'include' });
+      const text = await res.text();
+      if (!res.ok) throw new Error(formatApiErrorText(text, 'Failed to send ACH enrollment request'));
+      setMessage('ACH enrollment request sent. The worker must complete it in the authenticated portal.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Failed to send ACH enrollment request');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function rejectWorker() {
     try {
       setBusy(true);
@@ -483,6 +499,8 @@ async function downloadAllDocuments() {
     setPackageFacilityName('');
     setPackageRecipientEmail('');
     setPackageMessage('');
+    setIncludeCandidateContactInfo(false);
+    setPackageFacilityNote('');
     setShowSendPackage(true);
   }
 
@@ -518,6 +536,8 @@ async function downloadAllDocuments() {
             facilityId: packageFacilityId || null,
             facilityName: packageFacilityName.trim() || null,
             documentIds: selectedDocumentIds,
+            includeCandidateContactInfo,
+            message: packageFacilityNote.trim() || null,
           }),
         }
       );
@@ -843,6 +863,12 @@ const icaSignedStepLabel = isIcaSigned
             </div>
           </section>
 
+          <section className="rounded-[1.75rem] border border-emerald-200 bg-white p-6 shadow-sm">
+            <h2 className="text-xl font-bold tracking-tight text-slate-950">ACH / Zelle Payment Enrollment</h2>
+            <p className="mt-2 text-sm text-slate-600">Send a secure request. Banking information is collected only in the authenticated worker portal and is not included in facility document packages.</p>
+            <button type="button" onClick={requestAchEnrollment} disabled={busy} className="mt-4 inline-flex rounded-full bg-emerald-700 px-5 py-3 text-sm font-semibold text-white disabled:opacity-60">Send ACH Enrollment Request</button>
+          </section>
+
           <section className="rounded-[1.75rem] border border-rose-200 bg-white p-6 shadow-sm">
             <h2 className="text-xl font-bold tracking-tight text-slate-950">
               Reset worker password
@@ -901,8 +927,7 @@ const icaSignedStepLabel = isIcaSigned
       <option value="CPR">CPR</option>
       <option value="PHYSICAL">Physical</option>
       <option value="TB_REPORT">TB Report</option>
-      <option value="ID">ID</option>
-      <option value="STATE_ID">State ID</option>
+      <option value="ID">State ID</option>
       <option value="VACCINATION">Vaccination</option>
       <option value="BACKGROUND_CHECK">Background Check</option>
       <option value="OTHER">Other</option>
@@ -1040,20 +1065,58 @@ const icaSignedStepLabel = isIcaSigned
 
       <div className="md:col-span-2">
         <label className="mb-2 block text-sm font-semibold text-slate-700">
-          Recipient email *
+          Recipient email(s) *
         </label>
 
         <input
-          type="email"
+          type="text"
           value={packageRecipientEmail}
           onChange={(e) => setPackageRecipientEmail(e.target.value)}
-          placeholder="staffing@facility.com"
+          placeholder="staffing@facility.com, administrator@facility.com"
           required
           className="w-full rounded-2xl border border-slate-300 bg-white px-4 py-3 text-sm"
         />
 
         <p className="mt-2 text-xs leading-5 text-slate-500">
-          You can type any email address here. The facility does not need a Wezen account.
+          Enter up to 10 addresses, separated by commas or semicolons. The recipients do not need Wezen accounts.
+        </p>
+      </div>
+    </div>
+
+    <div className="mt-6 grid gap-4 md:grid-cols-2">
+      <label className="flex cursor-pointer items-start gap-3 rounded-2xl border border-slate-200 bg-white p-4">
+        <input
+          type="checkbox"
+          checked={includeCandidateContactInfo}
+          onChange={(e) => setIncludeCandidateContactInfo(e.target.checked)}
+          className="mt-1 h-4 w-4 accent-cyan-700"
+        />
+
+        <span>
+          <span className="block text-sm font-bold text-slate-900">
+            Include candidate contact information
+          </span>
+          <span className="mt-1 block text-xs leading-5 text-slate-500">
+            Adds the candidate&apos;s email
+            {worker.phone ? ' and phone number' : ''} to the facility email.
+          </span>
+        </span>
+      </label>
+
+      <div>
+        <label className="mb-2 block text-sm font-semibold text-slate-700">
+          Message to facility (optional)
+        </label>
+        <textarea
+          value={packageFacilityNote}
+          onChange={(e) => setPackageFacilityNote(e.target.value)}
+          maxLength={3000}
+          rows={5}
+          placeholder="Example: The candidate prefers PM shifts and is available Monday through Thursday."
+          className="w-full resize-y rounded-2xl border border-slate-300 bg-white px-4 py-3 text-sm leading-6"
+        />
+        <p className="mt-1 text-right text-xs text-slate-500">
+          {packageFacilityNote.length}/3000
         </p>
       </div>
     </div>
@@ -1065,7 +1128,7 @@ const icaSignedStepLabel = isIcaSigned
             Documents to include
           </div>
           <div className="mt-1 text-xs text-slate-500">
-            Current, non-expired documents are selected by default.
+            Current, non-expired documents are selected by default. SSN documents are never included.
           </div>
         </div>
 

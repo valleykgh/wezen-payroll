@@ -36,9 +36,6 @@ export function Footer() {
             Access
           </div>
           <div className="mt-4 space-y-3">
-            <Link href="/login" className="block text-sm text-slate-600 transition hover:text-slate-950">
-              Login
-            </Link>
             <Link href="/signup/facility" className="block text-sm text-slate-600 transition hover:text-slate-950">
               Create Facility Account
             </Link>

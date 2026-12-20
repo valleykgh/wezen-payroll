@@ -35,6 +35,9 @@ export function FacilityApplicantsClient() {
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState('');
   const [shiftIdFilter, setShiftIdFilter] = useState('');
+  const [view, setView] = useState<'pending' | 'all'>('pending');
+  const [rejectId, setRejectId] = useState('');
+  const [rejectReason, setRejectReason] = useState('');
 
   async function loadRequests() {
     const params = new URLSearchParams(window.location.search);
@@ -85,7 +88,7 @@ export function FacilityApplicantsClient() {
     try {
       const reason =
         action === 'reject'
-          ? window.prompt('Please enter the reason for rejecting this applicant:')?.trim()
+          ? rejectReason.trim()
           : undefined;
 
       if (action === 'reject' && !reason) {
@@ -104,8 +107,11 @@ export function FacilityApplicantsClient() {
         method: 'POST',
         ...(body ? { body: JSON.stringify(body) } : {}),
       });
-      setMessage(action === 'approve' ? 'Applicant approved.' : 'Applicant rejected.');
+      setRejectId('');
+      setRejectReason('');
       await loadRequests();
+      setMessage(action === 'approve' ? 'Applicant approved.' : 'Applicant rejected.');
+      window.dispatchEvent(new CustomEvent('wezen-notifications-changed'));
     } catch (error) {
       setMessage(error instanceof Error ? error.message : `Failed to ${action} applicant`);
     } finally {
@@ -158,10 +164,21 @@ export function FacilityApplicantsClient() {
     loadRequests();
   }, []);
 
+  const pending = requests.filter((request) => !['APPROVED', 'REJECTED', 'CANCELLED'].includes(request.status));
+  const visibleRequests = view === 'pending' ? pending : requests;
+
   return (
     <div className="grid gap-4">
+      <div className="rounded-3xl border border-cyan-200 bg-cyan-50 p-4">
+        <h2 className="text-xl font-bold text-slate-950">{pending.length} request{pending.length === 1 ? '' : 's'} need review</h2>
+        <p className="mt-1 text-sm text-slate-700">Review the shift and worker, then approve or reject.</p>
+        <div className="mt-3 grid grid-cols-2 gap-2">
+          <button type="button" aria-pressed={view === 'pending'} onClick={() => setView('pending')} className={`min-h-11 rounded-xl p-3 text-sm font-bold ${view === 'pending' ? 'bg-cyan-700 text-white' : 'bg-white text-slate-700'}`}>Needs review</button>
+          <button type="button" aria-pressed={view === 'all'} onClick={() => setView('all')} className={`min-h-11 rounded-xl p-3 text-sm font-bold ${view === 'all' ? 'bg-cyan-700 text-white' : 'bg-white text-slate-700'}`}>All requests</button>
+        </div>
+      </div>
       {message ? (
-        <div className="fixed left-1/2 top-1/2 z-50 w-[86%] -translate-x-1/2 -translate-y-1/2 rounded-3xl border-2 border-red-700 bg-red-600 px-6 py-6 text-center text-lg font-extrabold text-white shadow-2xl">
+        <div role="status" className="rounded-2xl border border-cyan-200 bg-cyan-50 p-4 text-sm font-semibold text-cyan-950">
           {message}
         </div>
       ) : null}
@@ -172,13 +189,13 @@ export function FacilityApplicantsClient() {
         </div>
       ) : null}
 
-      {!loading && requests.length === 0 ? (
+      {!loading && visibleRequests.length === 0 ? (
         <div className="rounded-3xl bg-white p-5 text-sm text-slate-600 shadow-sm ring-1 ring-slate-200">
-          No applicants yet.
+          {view === 'pending' ? 'You are up to date. No requests need review.' : 'No applicants yet.'}
         </div>
       ) : null}
 
-      {requests.map((request) => {
+      {visibleRequests.map((request) => {
         const workerName =
           [request.professional.firstName, request.professional.lastName].filter(Boolean).join(' ') ||
           request.professional.email ||
@@ -249,11 +266,19 @@ export function FacilityApplicantsClient() {
             <button
               type="button"
               onClick={() => sendApplicantMessage(request.id)}
-              disabled={busyId === request.id}
+              disabled={Boolean(busyId)}
               className="mt-4 w-full rounded-2xl bg-cyan-700 px-4 py-3 text-sm font-bold text-white disabled:opacity-60"
             >
               {busyId === request.id ? 'Working...' : 'Send Message'}
             </button>
+
+            {rejectId === request.id && <div className="mt-4 rounded-2xl border border-rose-200 bg-rose-50 p-4">
+              <label className="block text-sm font-bold text-rose-950">Reason for rejection<textarea value={rejectReason} onChange={(event) => setRejectReason(event.target.value)} className="mt-2 min-h-24 w-full rounded-xl border border-rose-300 bg-white p-3" /></label>
+              <div className="mt-3 grid grid-cols-2 gap-2">
+                <button type="button" onClick={() => updateRequest(request.id, 'reject')} disabled={Boolean(busyId) || !rejectReason.trim()} className="min-h-11 rounded-xl bg-rose-700 p-3 text-sm font-bold text-white disabled:opacity-50">Confirm rejection</button>
+                <button type="button" onClick={() => setRejectId('')} disabled={Boolean(busyId)} className="min-h-11 rounded-xl bg-white p-3 text-sm font-bold text-slate-700">Keep request</button>
+              </div>
+            </div>}
 
             {request.status === 'CANCELLATION_REQUESTED' ? (
               <div className="mt-4 rounded-2xl border border-amber-200 bg-amber-50 p-4">
@@ -265,7 +290,7 @@ export function FacilityApplicantsClient() {
                   <button
                     type="button"
                     onClick={() => updateCancellation(request.id, 'approve-cancellation')}
-                    disabled={busyId === request.id}
+                    disabled={Boolean(busyId)}
                     className="rounded-2xl bg-amber-600 px-4 py-3 text-sm font-bold text-white disabled:opacity-60"
                   >
                     {busyId === request.id ? 'Working...' : 'Approve Cancel'}
@@ -274,7 +299,7 @@ export function FacilityApplicantsClient() {
                   <button
                     type="button"
                     onClick={() => updateCancellation(request.id, 'deny-cancellation')}
-                    disabled={busyId === request.id}
+                    disabled={Boolean(busyId)}
                     className="rounded-2xl bg-slate-950 px-4 py-3 text-sm font-bold text-white disabled:opacity-60"
                   >
                     {busyId === request.id ? 'Working...' : 'Deny Cancel'}
@@ -286,7 +311,7 @@ export function FacilityApplicantsClient() {
                 <button
                   type="button"
                   onClick={() => updateRequest(request.id, 'approve')}
-                  disabled={busyId === request.id}
+                  disabled={Boolean(busyId)}
                   className="rounded-2xl bg-emerald-600 px-4 py-3 text-sm font-bold text-white disabled:opacity-60"
                 >
                   {busyId === request.id ? 'Working...' : 'Approve'}
@@ -294,8 +319,8 @@ export function FacilityApplicantsClient() {
 
                 <button
                   type="button"
-                  onClick={() => updateRequest(request.id, 'reject')}
-                  disabled={busyId === request.id}
+                  onClick={() => { setRejectId(request.id); setRejectReason(''); }}
+                  disabled={Boolean(busyId)}
                   className="rounded-2xl bg-rose-600 px-4 py-3 text-sm font-bold text-white disabled:opacity-60"
                 >
                   {busyId === request.id ? 'Working...' : 'Reject'}

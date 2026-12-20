@@ -1,17 +1,28 @@
 import express from "express";
 import multer from "multer";
+import crypto from "crypto";
 import { requireAuth, requireRole } from "../../middleware/authMiddleware";
 import {
   generatePaystubWorkbook,
   parsePayrollWorkbooks,
   recordsFor,
   summarize,
+  ParsedPayroll,
 } from "../../services/paystubGenerator";
 import { generateUploadedPaystubPdf } from "../../services/uploadedPaystubPdf";
 import { sendPaystubEmail } from "../../lib/email";
-import { getOneDrivePayrollSyncStatus, queueOneDrivePayrollSync } from "../../services/oneDrivePayrollSync";
+import {
+  downloadSelectedOneDrivePayrollFiles,
+  getOneDrivePayrollSnapshot,
+  getOneDrivePayrollSyncStatus,
+  listOneDrivePayrollFolder,
+  queueOneDrivePayrollSync,
+} from "../../services/oneDrivePayrollSync";
 
 const router = express.Router();
+const UPLOAD_SESSION_TTL_MS = 15 * 60 * 1000;
+type UploadSession = { ownerId: string; parsed: ParsedPayroll; annualParsed: ParsedPayroll; expiresAt: number };
+const uploadSessions = new Map<string, UploadSession>();
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { files: 60, fileSize: 20 * 1024 * 1024, fieldSize: 1024 * 1024 },
@@ -45,6 +56,69 @@ function uploadedFiles(req: express.Request) {
   }));
 }
 
+function removeExpiredSessions() {
+  const now = Date.now();
+  for (const [id, session] of uploadSessions) {
+    if (session.expiresAt <= now) uploadSessions.delete(id);
+  }
+}
+
+// Do not retain expired payroll rows just because the generator is idle.
+// `unref` prevents this housekeeping timer from keeping the API process alive.
+const uploadSessionCleanupTimer = setInterval(removeExpiredSessions, 60 * 1000);
+uploadSessionCleanupTimer.unref();
+
+function removeOwnerSessions(owner: string) {
+  for (const [id, session] of uploadSessions) {
+    if (session.ownerId === owner) uploadSessions.delete(id);
+  }
+}
+
+function ownerId(req: express.Request) {
+  return String((req as any).user?.id || "");
+}
+
+function annualPayrollWithSelected(parsed: ParsedPayroll, selectedFiles: string[]): ParsedPayroll {
+  const snapshot = getOneDrivePayrollSnapshot();
+  if (!snapshot) {
+    throw Object.assign(new Error("The annual OneDrive payroll index is still loading. Please wait a few minutes and try again."), { status: 503 });
+  }
+  const replacedFiles = new Set(selectedFiles.map((name) => name.trim().toLocaleLowerCase()));
+  const records = snapshot.records
+    .filter((record) => !replacedFiles.has(record.sourceFile.trim().toLocaleLowerCase()))
+    .concat(parsed.records)
+    .sort((a, b) => a.periodEnd.getTime() - b.periodEnd.getTime() || a.sourceFile.localeCompare(b.sourceFile));
+  const employees = new Map<string, string>();
+  for (const name of [...snapshot.employees, ...parsed.employees]) employees.set(name.trim().toLocaleLowerCase(), name);
+  return { records, employees: [...employees.values()].sort(), warnings: [...snapshot.warnings, ...parsed.warnings] };
+}
+
+function createUploadSession(req: express.Request, parsed: ParsedPayroll, selectedFiles: string[]) {
+  removeExpiredSessions();
+  removeOwnerSessions(ownerId(req));
+  const sessionId = crypto.randomUUID();
+  const expiresAt = Date.now() + UPLOAD_SESSION_TTL_MS;
+  uploadSessions.set(sessionId, { ownerId: ownerId(req), parsed, annualParsed: annualPayrollWithSelected(parsed, selectedFiles), expiresAt });
+  return { sessionId, expiresAt };
+}
+
+async function parsedPayroll(req: express.Request): Promise<{ parsed: ParsedPayroll; annualParsed: ParsedPayroll }> {
+  removeExpiredSessions();
+  const sessionId = String(req.body.sessionId || "").trim();
+  if (sessionId) {
+    const session = uploadSessions.get(sessionId);
+    if (!session || session.ownerId !== ownerId(req)) {
+      throw Object.assign(new Error("Your uploaded payroll session expired. Select the files again."), { status: 410 });
+    }
+    session.expiresAt = Date.now() + UPLOAD_SESSION_TTL_MS;
+    return { parsed: session.parsed, annualParsed: session.annualParsed };
+  }
+  const files = uploadedFiles(req);
+  if (!files.length) throw Object.assign(new Error("Select at least one .xlsx payroll file"), { status: 400 });
+  const parsed = await parsePayrollWorkbooks(files);
+  return { parsed, annualParsed: annualPayrollWithSelected(parsed, files.map((file) => file.originalname)) };
+}
+
 function selection(req: express.Request) {
   const employee = String(req.body.employee || "").trim();
   const year = Number(req.body.year);
@@ -66,41 +140,76 @@ router.post("/paystub-generator/scan", upload.array("files", 60), async (req, re
     const files = uploadedFiles(req);
     if (!files.length) return res.status(400).json({ error: "Select at least one .xlsx payroll file" });
     const parsed = await parsePayrollWorkbooks(files);
-    return res.json({ employees: parsed.employees, warnings: parsed.warnings });
+    const { sessionId, expiresAt } = createUploadSession(req, parsed, files.map((file) => file.originalname));
+    res.setHeader("Cache-Control", "no-store, private");
+    return res.json({ employees: parsed.employees, warnings: parsed.warnings, sessionId, expiresAt: new Date(expiresAt).toISOString() });
   } catch (error: any) {
     console.error("POST /api/admin/paystub-generator/scan failed", error);
     return res.status(500).json({ error: error?.message || "Failed to scan payroll files" });
   }
 });
 
+router.get("/paystub-generator/onedrive/files", async (req, res) => {
+  try {
+    const folderId = typeof req.query.folderId === "string" ? req.query.folderId : undefined;
+    const listing = await listOneDrivePayrollFolder(folderId);
+    res.setHeader("Cache-Control", "no-store, private");
+    return res.json(listing);
+  } catch (error: any) {
+    console.error("GET /api/admin/paystub-generator/onedrive/files failed", error);
+    return res.status(error?.status || 500).json({ error: error?.message || "Failed to list OneDrive payroll files" });
+  }
+});
+
+router.post("/paystub-generator/onedrive/scan", async (req, res) => {
+  try {
+    const fileIds = Array.isArray(req.body?.fileIds) ? req.body.fileIds.map(String) : [];
+    const files = await downloadSelectedOneDrivePayrollFiles(fileIds);
+    const parsed = await parsePayrollWorkbooks(files);
+    const { sessionId, expiresAt } = createUploadSession(req, parsed, files.map((file) => file.originalname));
+    res.setHeader("Cache-Control", "no-store, private");
+    return res.json({
+      employees: parsed.employees,
+      warnings: parsed.warnings,
+      sessionId,
+      expiresAt: new Date(expiresAt).toISOString(),
+      files: files.map((file) => file.originalname),
+    });
+  } catch (error: any) {
+    console.error("POST /api/admin/paystub-generator/onedrive/scan failed", error);
+    return res.status(error?.status || 500).json({ error: error?.message || "Failed to process OneDrive payroll files" });
+  }
+});
+
 router.post("/paystub-generator/preview", upload.array("files", 60), async (req, res) => {
   try {
-    const files = uploadedFiles(req);
     const selected = selection(req);
-    if (!files.length) return res.status(400).json({ error: "Select at least one .xlsx payroll file" });
     if (!selected) return res.status(400).json({ error: "Employee and valid payroll year are required" });
-    const parsed = await parsePayrollWorkbooks(files);
+    const { parsed, annualParsed } = await parsedPayroll(req);
     const records = recordsFor(parsed, selected.employee, selected.year);
+    const annualRecords = recordsFor(annualParsed, selected.employee, selected.year);
     if (!records.length) return res.status(404).json({ error: "No paid rows found for that employee and year" });
-    return res.json({ records, summary: summarize(records), warnings: parsed.warnings });
+    const selectedSummary = summarize(records);
+    const latestPeriodEnd = Math.max(...records.map((record) => record.periodEnd.getTime()));
+    const ytdPaid = summarize(annualRecords.filter((record) => record.periodEnd.getTime() <= latestPeriodEnd)).totalPaid;
+    return res.json({ records, summary: { ...selectedSummary, totalPaid: ytdPaid }, warnings: parsed.warnings });
   } catch (error: any) {
     console.error("POST /api/admin/paystub-generator/preview failed", error);
-    return res.status(500).json({ error: error?.message || "Failed to preview paystubs" });
+    return res.status(error?.status || 500).json({ error: error?.message || "Failed to preview paystubs" });
   }
 });
 
 router.post("/paystub-generator/workbook", upload.array("files", 60), async (req, res) => {
   try {
-    const files = uploadedFiles(req);
     const selected = selection(req);
     const candidate = candidateDetails(req);
-    if (!files.length) return res.status(400).json({ error: "Select at least one .xlsx payroll file" });
     if (!selected) return res.status(400).json({ error: "Employee and valid payroll year are required" });
     if (!candidate) return res.status(400).json({ error: "Candidate address, 4-digit SSN ending, and employee ID are required" });
-    const parsed = await parsePayrollWorkbooks(files);
+    const { parsed, annualParsed } = await parsedPayroll(req);
     const records = recordsFor(parsed, selected.employee, selected.year);
+    const annualRecords = recordsFor(annualParsed, selected.employee, selected.year);
     if (!records.length) return res.status(404).json({ error: "No paid rows found for that employee and year" });
-    const output = await generatePaystubWorkbook(selected.employee, selected.year, records, candidate);
+    const output = await generatePaystubWorkbook(selected.employee, selected.year, records, candidate, annualRecords);
     const safeName = selected.employee.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "") || "employee";
     res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
     res.setHeader("Content-Disposition", `attachment; filename="${safeName}-${selected.year}-paystubs.xlsx"`);
@@ -108,22 +217,21 @@ router.post("/paystub-generator/workbook", upload.array("files", 60), async (req
     return res.send(output);
   } catch (error: any) {
     console.error("POST /api/admin/paystub-generator/workbook failed", error);
-    return res.status(500).json({ error: error?.message || "Failed to generate paystub workbook" });
+    return res.status(error?.status || 500).json({ error: error?.message || "Failed to generate paystub workbook" });
   }
 });
 
 router.post("/paystub-generator/pdf", upload.array("files", 60), async (req, res) => {
   try {
-    const files = uploadedFiles(req);
     const selected = selection(req);
     const candidate = candidateDetails(req);
-    if (!files.length) return res.status(400).json({ error: "Select at least one .xlsx payroll file" });
     if (!selected) return res.status(400).json({ error: "Employee and valid payroll year are required" });
     if (!candidate) return res.status(400).json({ error: "Candidate address, 4-digit SSN ending, and employee ID are required" });
-    const parsed = await parsePayrollWorkbooks(files);
+    const { parsed, annualParsed } = await parsedPayroll(req);
     const records = recordsFor(parsed, selected.employee, selected.year);
+    const annualRecords = recordsFor(annualParsed, selected.employee, selected.year);
     if (!records.length) return res.status(404).json({ error: "No paid rows found for that employee and year" });
-    const output = await generateUploadedPaystubPdf(selected.employee, candidate, records);
+    const output = await generateUploadedPaystubPdf(selected.employee, candidate, records, undefined, annualRecords);
     const safeName = selected.employee.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "") || "employee";
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader("Content-Disposition", `attachment; filename="${safeName}-${selected.year}-paystubs.pdf"`);
@@ -132,25 +240,24 @@ router.post("/paystub-generator/pdf", upload.array("files", 60), async (req, res
     return res.send(output);
   } catch (error: any) {
     console.error("POST /api/admin/paystub-generator/pdf failed", error);
-    return res.status(500).json({ error: error?.message || "Failed to generate paystub PDF" });
+    return res.status(error?.status || 500).json({ error: error?.message || "Failed to generate paystub PDF" });
   }
 });
 
 router.post("/paystub-generator/email", upload.array("files", 60), async (req, res) => {
   try {
-    const files = uploadedFiles(req);
     const selected = selection(req);
     const candidate = candidateDetails(req);
     const candidateEmail = String(req.body.candidateEmail || "").trim().toLowerCase();
-    if (!files.length) return res.status(400).json({ error: "Select at least one .xlsx payroll file" });
     if (!selected) return res.status(400).json({ error: "Employee and valid payroll year are required" });
     if (!candidate) return res.status(400).json({ error: "Candidate address, 4-digit SSN ending, and employee ID are required" });
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidateEmail)) return res.status(400).json({ error: "A valid candidate email address is required" });
 
-    const parsed = await parsePayrollWorkbooks(files);
+    const { parsed, annualParsed } = await parsedPayroll(req);
     const records = recordsFor(parsed, selected.employee, selected.year);
+    const annualRecords = recordsFor(annualParsed, selected.employee, selected.year);
     if (!records.length) return res.status(404).json({ error: "No paid rows found for that employee and year" });
-    const pdf = await generateUploadedPaystubPdf(selected.employee, candidate, records);
+    const pdf = await generateUploadedPaystubPdf(selected.employee, candidate, records, undefined, annualRecords);
     const safeName = selected.employee.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "") || "employee";
     const fileName = `${safeName}-${selected.year}-paystubs.pdf`;
     await sendPaystubEmail({
@@ -164,7 +271,7 @@ router.post("/paystub-generator/email", upload.array("files", 60), async (req, r
     return res.json({ ok: true, email: candidateEmail, fileName, payPeriods: records.length });
   } catch (error: any) {
     console.error("POST /api/admin/paystub-generator/email failed", error);
-    return res.status(500).json({ error: error?.message || "Failed to email paystub PDF" });
+    return res.status(error?.status || 500).json({ error: error?.message || "Failed to email paystub PDF" });
   }
 });
 

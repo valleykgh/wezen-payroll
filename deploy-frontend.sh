@@ -9,6 +9,7 @@ TASK_FAMILY="wezen-payroll-frontend-task"
 CONTAINER_NAME="frontend"
 ECR_REPO="wezen-payroll-frontend"
 API_URL="https://api.payroll.wezenstaffing.com"
+TURNSTILE_SITE_KEY="${TURNSTILE_SITE_KEY:-0x4AAAAAAENoEFj8z9tNetBn}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TASK_DEF_FILE="$SCRIPT_DIR/frontend-task-def.json"
@@ -38,6 +39,7 @@ docker buildx build \
   --platform linux/amd64 \
   -f apps/frontend/Dockerfile \
   --build-arg NEXT_PUBLIC_API_URL="$API_URL" \
+  --build-arg NEXT_PUBLIC_TURNSTILE_SITE_KEY="$TURNSTILE_SITE_KEY" \
   -t "$IMAGE_URI" \
   --push \
   .
